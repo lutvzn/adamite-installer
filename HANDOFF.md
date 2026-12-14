@@ -1,8 +1,8 @@
 # adamite-installer: handoff
 
-Status on 2026-12-14: step 1 of "Order of work" is done, except for trying updates. The code in `src/`
-installs Adamite from the ISO in a VM, and the result starts, with and without Secure Boot. There is no window
-yet, and nothing has run on real hardware.
+Status on 2026-12-14: steps 1 to 4 of "Order of work" are done. `build-iso.sh` makes an ISO that starts the
+installer, and it installs Adamite in a VM with only touch, only a controller or only a keyboard. "What the VM
+tests covered" has the details. Nothing has run on real hardware yet.
 
 adamite-installer is a graphical installer for [Adamite](https://github.com/lutvzn/adamite) that works with
 touch or a game controller alone, so handheld owners don't need a keyboard or mouse. It asks a few
@@ -42,8 +42,9 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 - **GNOME Kiosk is the compositor.** It's on the ISO, where Anaconda uses it (checked). Cage isn't
   (checked).
 - **The touch keyboard and controller code come from adamite-greeter:** `src/keyboard.rs` and
-  `src/gamepad.rs`. Copy them once the uncommitted changes there are committed, and write the commit here.
-  Fix bugs in both places. If that gets tiresome, move them to a shared crate.
+  `src/gamepad.rs`. They are unchanged copies of its working folder on 2026-12-14, so commit `d7394c2` plus
+  changes that weren't committed yet. Compare them again once those are. Fix bugs in both
+  places. If that gets tiresome, move them to a shared crate.
 - **The first version erases the whole disk.** `to-disk` can't do anything else (checked).
 - **The first version doesn't encrypt.** See "Encryption".
 - **Fedora's installer stays in the boot menu,** for dual boot, encryption and anything unusual.
@@ -58,8 +59,10 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 
 1. **Welcome:** says what will happen, and shows which controls work. Lists anything that would stop the
    installation, such as no suitable disk or too little memory, before asking any questions.
-2. **Keyboard and time zone:** lists to pick from. The layout is for physical keyboards, and starts as US.
-   There's no network to guess the time zone from, so the user chooses it.
+2. **Keyboard, then time zone:** two pages, each with a list that fills a second one, because both don't fit on a
+   7-inch screen. The layout is for physical keyboards, and starts as US. It also applies to the installer itself,
+   so a password typed there is the same later. There's no network to guess the time zone from, so the user
+   chooses it.
 3. **Disk:** one card per disk, with its name, size, and whether it's internal, USB or an SD card. Says if
    it has Windows or other partitions on it. See "Choosing a disk safely".
 4. **User:** full name, username and password. The username is suggested from the full name. The password
@@ -127,13 +130,25 @@ A mistake here destroys someone's files, so these rules come before looks and co
 
 ## Starting on the ISO
 
-- Put everything in **`images/product.img`** on the ISO. Fedora's ISO copies its contents over the
-  installer's system at boot (checked in its boot scripts). It holds our program, a systemd unit and the
-  controller driver.
-- The unit starts our program in place of Anaconda. The boot menu gets two entries: "Install Adamite",
-  which is the default, and "Fedora's installer". A word on the kernel command line tells them apart.
-- Anaconda opens GNOME Kiosk through `/usr/libexec/anaconda/run-in-new-session` (checked). Do the same.
-- The boot menu waits 60 seconds (checked) and probably ignores controllers. Shorten that to about 5.
+`build-iso.sh` does this to a finished ISO:
+
+- Everything is in **`images/product.img`**. Fedora's ISO copies its contents over the installer's system at
+  boot (checked).
+- **The boot menu** starts "Install Adamite" after 5 seconds, with `systemd.unit=adamite-installer.target` on the
+  kernel command line. "Fedora's installer" is the second entry. `boot-menu.py` stops the build if Fedora's menu
+  looks different than expected. The menu is on the ISO twice, and the second one is inside the EFI partition.
+- **`data/adamite-installer.service`** opens GNOME Kiosk with our program. If either can't start or crashes,
+  systemd starts Fedora's installer (checked for both).
+
+Three things that went wrong before, so don't undo them:
+
+- Fedora's `run-in-new-session` never ends if the window crashes, so the screen stayed black. systemd opens
+  the session itself now.
+- It has to be console 7. On the first six, logind starts a root shell, which ends our window without an
+  error.
+- Without `GSK_DEBUG=full-redraw`, lines of the previous page stay on the screen.
+
+From a slow USB stick, the screen is grey for a few seconds before the window opens (checked with 12 MB/s).
 
 ### Controllers need one extra driver
 
@@ -141,9 +156,9 @@ Fedora leaves `xpad`, the driver for Xbox controllers, off the ISO (checked: it'
 installer's system nor in its initramfs). The ROG Ally's controller needs it too.
 
 - Take `xpad.ko.xz` (21 KB) from Fedora's `kernel-modules-extra` package of **exactly** the ISO's kernel, now
-  `7.2.11-300.fc45`. It exists and Fedora signed it (checked), so it should load with Secure Boot on.
-- It needs `ff-memless`, which is in the initramfs (checked).
-- The version has to change together with the ISO's. Make the ISO build fail if they differ.
+  `7.2.11-300.fc45`. Fedora signed it, and it loads with Secure Boot on (checked).
+- It needs `ff-memless`, which is on the ISO (checked).
+- The version has to change together with the ISO's. `build-iso.sh` has it, and stops if they differ.
 - The drivers for touchscreens (`hid-multitouch`, `i2c-hid`), the Steam Deck, the Legion Go and PlayStation
   controllers are in the initramfs (checked). That they load on real devices isn't tested.
 
@@ -161,7 +176,8 @@ ones in Adamite's `ks.cfg`. The image doesn't name a file system (checked), so t
 
 - **Before it,** write `/etc/ostree/prepare-root.conf` on the ISO. bootc reads it from the system it runs on and
   stops without it. Fedora's installer does the same (checked).
-- **After it,** unmount `/run/bootc/storage`, which bootc leaves mounted from the new disk (checked).
+- **After it,** unmount `/run/bootc/storage`, which bootc leaves mounted from the new disk (checked). If it fails,
+  it also leaves `/run/bootc/mounts/rootfs`, and then trying again would find the disk in use (checked).
 
 `to-disk` creates no user and sets no keyboard layout or time zone. The new system is in
 `ostree/deploy/default/deploy/*.0` on partition 3, and its `/var` is in `ostree/deploy/default/var` (checked).
@@ -195,8 +211,8 @@ Adamite's experimental kernel is signed with Universal Blue's key, which PCs don
 Boot on, the installed system only starts after that key is enrolled. That happens on a blue screen before
 any system starts, so our touch keyboard can't help there.
 
-The first version only has to warn about this in time. The ISO has `mokutil` (checked), which can tell both
-whether Secure Boot is on and whether a key is trusted. The key has to be added to `product.img`.
+So the installer only warns about it, on the first screen and on Confirm. It asks `mokutil`, which is on the ISO,
+whether the PC trusts `data/ublue.der`. This works with a PC's usual keys and with the key enrolled (checked).
 
 ## Encryption
 
@@ -225,31 +241,36 @@ then, the Confirm screen says that the disk won't be encrypted.
 
 ## Order of work
 
-Do the risky parts first. Each step ends with something that works:
+The risky parts came first:
 
-1. **Install without a window.** Done, except for the updates. In a VM, run `bootc install` by hand from the
-   ISO, then the steps after it. It has to start, log in through adamite-greeter, and show no failed services or SELinux denials. Try a few
-   updates too, for `/boot`. Turn the commands into Rust once they work.
-2. **Open a window on the ISO.** `product.img` with a small GTK program, started instead of Anaconda. Check
-   `xpad`, touch, and the size and rotation of the picture.
-3. **Build the screens** in a window on the desktop, with a pretend `bootc`, as adamite-greeter does with
-   `try.sh`.
-4. **Put them together,** including errors.
-5. **Try it on a ROG Ally.**
+1. **Install without a window.** Done, except for updates. Try a few once Adamite's image is published, also to
+   see whether they fit in `/boot`.
+2. **Open a window on the ISO.** Done.
+3. **Build the screens.** Done.
+4. **Put them together,** including errors. Done.
+5. **Try it on a ROG Ally.** Next. Look at touch, the controller, the size and rotation of the picture, and
+   whether the installed system starts.
 
 ## Building and testing
 
-Adamite has no Rust, so build in adamite-greeter's container (its `Containerfile.dev`):
+Everything builds in a container, from `Containerfile.dev`. Adamite itself has no Rust.
+
+| Command | What it does |
+|---|---|
+| `./try.sh` | Opens the installer in a window, with pretend disks and a pretend `bootc` (`pretend.sh`). `PRETEND=fail`, `none` or `key` shows what happens if something is wrong |
+| `./build-iso.sh IN.iso OUT.iso` | Puts the installer on an ISO made by Adamite's `build-iso.sh` |
+| `vm/vm.sh` | Starts an ISO or the installed system in a VM without a network, and presses, taps and looks. Its first lines explain it |
+
+The checks, which need `./try.sh` once for the container:
 
 ```sh
 podman run --rm --security-opt label=disable -v "$PWD:/w" -w /w -v adamite-installer-cargo:/root/.cargo \
-    adamite-greeter-dev sh -c 'cargo fmt --check && cargo clippy --all-targets -- -D warnings &&
-    cargo test && cargo build --release --example install'
+    adamite-installer-dev sh -c 'cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test'
 ```
 
-`vm/vm.sh` starts the ISO or the installed system in a VM without a network, and runs scripts in it. It needs
-`~/.cache/adamite-installer-vm/adamite.iso` and the container `adamite-qemu-tpm`, which only exists on the
-developer's PC for now. To install without a window:
+The VM needs `adamite.iso` and `touch.iso` in `~/.cache/adamite-installer-vm`, and the container
+`adamite-qemu-tpm`, which only exists on the developer's PC for now. To install without the window, for
+example to try a change in `src/install.rs`:
 
 ```sh
 vm/vm.sh share target/release/examples/install && vm/vm.sh installer
@@ -258,11 +279,10 @@ mkdir /run/t && cd /run/t && tar -xf /dev/disk/by-id/virtio-share
 echo 'a password' | ./install target ana 'Ana Souza' br America/Sao_Paulo
 ```
 
-The only crate besides the future GTK ones is `serde_json`, for the output of `lsblk`.
+The only crate besides GTK's and libadwaita's is `serde_json`, for the output of `lsblk`.
 
-The
-finished program goes on the ISO through `build-iso.sh` in the Adamite repository. The installed system
-doesn't need it.
+`build-iso.sh` should become part of the one in the Adamite repository, so that the ISO is only written once. The
+installed system doesn't need the installer.
 
 ## Tests it has to pass
 
@@ -279,6 +299,27 @@ doesn't need it.
    - no failed services and no SELinux denials in the new system
 3. **On real hardware:** the 2023 ROG Ally without any keyboard, and a laptop with NVIDIA graphics.
 
+### What the VM tests covered
+
+All on 2026-12-14, with the window on an ISO from `build-iso.sh`, started from its boot menu, without a network:
+
+- **Whole installations** with only a touchscreen, only an Xbox controller, and only a keyboard with a German
+  layout. After the first and the last, the new system had no failed system services or SELinux denials, the user could
+  log in and use `sudo`, and the second disk was the same byte for byte. After the one with the controller, the
+  new system wasn't started.
+- **Secure Boot:** the touch installation and its new system ran with it on and Universal Blue's key enrolled.
+  With only a PC's usual keys, the ISO starts and the warning appears.
+- **Holding the button:** a tap, or holding it for about a second, starts nothing.
+- **The disk pulled out** on Confirm, where nothing was erased, and during the copying. Both say what happened.
+  Plugged in again, it's back in the list, not selected.
+- **A damaged image:** bootc notices, and "Try again" works once the image is right.
+- **The window crashing or not starting:** Fedora's installer opens. Not tried during the copying.
+- **Sizes:** all pages at 1920x1080 and twice the size, as on a 7-inch screen, but in Cage instead of GNOME
+  Kiosk. Some at 4K.
+
+Not tested: pulling out the USB stick while installing, a full disk, a low battery, sleep and the lid, and a
+screen reader.
+
 ## Open questions
 
 - **A failed user service,** `systemd-tmpfiles-setup`, after every login: systemd says "Operation not permitted"
@@ -286,8 +327,8 @@ doesn't need it.
   isn't the installer (checked). It belongs in Adamite, but "no failed services" can't pass until it's fixed.
 - **Secure Boot key:** can a handheld owner enroll it without a USB keyboard? If not, should the guide say to
   turn Secure Boot off?
-- **Updates:** `ghcr.io/lutvzn/adamite:experimental` isn't published (checked), so an installed system has
-  nothing to update from. Publish it before anyone else uses this installer.
+- **Updates:** `ghcr.io/lutvzn/adamite:experimental` isn't published, so on the installed system `bootc upgrade`
+  says "manifest unknown" (checked). Publish it before anyone else uses this installer.
 - **Starting from USB** on a handheld means holding a volume button. Who explains that, and where?
 - **Screens built in sideways:** some handhelds have them. Does GNOME Kiosk turn the picture and the touch?
 - **Scaling:** does GNOME Kiosk pick a good size on a 7-inch 1080p screen?
