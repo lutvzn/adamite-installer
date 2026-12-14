@@ -24,8 +24,10 @@ def qmp(*commands):
 
 
 def key(names):
+    """Such as shift-a, or ret:2400 to hold it for 2.4 seconds."""
+    names, _, held = names.partition(":")
     keys = [{"type": "qcode", "data": k} for k in names.split("-")]
-    return "send-key", {"keys": keys, "hold-time": 40}
+    return "send-key", {"keys": keys, "hold-time": int(held or 40)}
 
 
 def run(script, seconds):
