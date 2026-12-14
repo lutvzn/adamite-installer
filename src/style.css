@@ -22,6 +22,10 @@ entry {
 }
 
 /* Where the controller or the keyboard is has to be clear from a sofa. */
+/* GTK hides this after a few seconds, but with a controller it's the only way to see where you are. */
+.gamepad button:focus,
+.gamepad row:focus,
+.gamepad checkbutton:focus,
 button:focus-visible,
 entry:focus-within,
 row:focus-visible,
