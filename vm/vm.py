@@ -53,12 +53,14 @@ def run(script, seconds):
 
 def touch(kind, x=0, y=0):
     """A finger at a place on the screen, in pixels of 1920 by 1080."""
-    slot = {"type": "mtt", "data": {"type": kind, "slot": 0, "tracking-id": 1 if kind != "end" else -1}}
-    place = [
-        {"type": "mtt", "data": {"type": "data", "slot": 0, "tracking-id": 1, "axis": axis, "value": value}}
-        for axis, value in [("x", x * 32767 // 1920), ("y", y * 32767 // 1080)]
-    ]
-    return "input-send-event", {"events": [slot] + (place if kind != "end" else [])}
+    def event(kind, axis="x", value=0):
+        finger = -1 if kind == "end" else 1
+        return {"type": "mtt", "data": {"type": kind, "slot": 0, "tracking-id": finger, "axis": axis, "value": value}}
+
+    events = [event(kind)]
+    if kind == "begin":
+        events += [event("data", "x", x * 32767 // 1920), event("data", "y", y * 32767 // 1080)]
+    return "input-send-event", {"events": events}
 
 
 plain = {" ": "spc", "-": "minus", "/": "slash", ".": "dot"}

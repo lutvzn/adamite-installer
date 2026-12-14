@@ -230,8 +230,6 @@ pub fn open() {
         .build();
 
     let stack = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .transition_duration(120)
         .vexpand(true)
         // Or a page would have to be as high as the highest one, also above the touch keyboard.
         .vhomogeneous(false)
@@ -885,6 +883,7 @@ impl Ui {
         self.show_keys(false);
         self.hold(false);
         let old = self.page.replace(page);
+        let chosen = self.disk.borrow().is_some();
         if page == Page::Power && old != Page::Power {
             self.before_power.set(old);
         }
@@ -893,6 +892,8 @@ impl Ui {
             Page::Disk => self.look_for_disks(),
             _ => {}
         }
+        // Otherwise GTK moves the focus to the first row of the next page's list, and selects it.
+        GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
         self.stack.set_visible_child_name(&page.name());
         self.title.set_label(page.title());
         let step = Page::QUESTIONS
@@ -926,6 +927,11 @@ impl Ui {
             _ => self.next.clone().upcast(),
         };
         focus.grab_focus();
+        // Whatever GTK does with the focus, no disk may be selected that nobody chose.
+        if page == Page::Disk && !chosen {
+            self.choose_no_disk();
+            self.refresh_bar();
+        }
         // A list can only scroll to its chosen row once it has a size.
         if let Ok(row) = focus.downcast::<gtk::ListBoxRow>() {
             glib::timeout_add_local_once(Duration::from_millis(60), move || show_row(&row));

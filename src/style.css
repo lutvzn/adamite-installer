@@ -31,8 +31,8 @@ checkbutton:focus-visible {
 }
 
 .bar {
-  min-height: 54px;
-  padding: 8px 14px;
+  min-height: 62px;
+  padding: 4px 14px;
 }
 
 .bar-button {
