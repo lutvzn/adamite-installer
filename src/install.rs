@@ -194,9 +194,18 @@ fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
 
     let user = &choices.user;
     fs::create_dir_all(root.join("var/home")).map_err(|e| format!("/var/home: {e}"))?;
+    // useradd would make the group itself, but only with the same ID as the user.
+    chroot(
+        &["groupadd", "--gid", &user.gid.to_string(), "--", &user.name],
+        None,
+    )?;
     chroot(
         &[
             "useradd",
+            "--uid",
+            &user.uid.to_string(),
+            "--gid",
+            &user.name,
             "--create-home",
             "--groups",
             "wheel",

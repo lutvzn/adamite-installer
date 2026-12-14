@@ -127,6 +127,8 @@ struct Fields {
     name: gtk::Entry,
     password: gtk::Entry,
     repeated: gtk::Entry,
+    uid: gtk::Entry,
+    gid: gtk::Entry,
     hostname: gtk::Entry,
     /// What's wrong with them.
     message: gtk::Label,
@@ -135,12 +137,14 @@ struct Fields {
 }
 
 impl Fields {
-    fn all(&self) -> [&gtk::Entry; 5] {
+    fn all(&self) -> [&gtk::Entry; 7] {
         [
             &self.full_name,
             &self.name,
             &self.password,
             &self.repeated,
+            &self.uid,
+            &self.gid,
             &self.hostname,
         ]
     }
@@ -150,6 +154,8 @@ impl Fields {
             full_name: self.full_name.text().trim().to_owned(),
             name: self.name.text().into(),
             password: self.password.text().into(),
+            uid: user::parse_id(&self.uid.text()),
+            gid: user::parse_id(&self.gid.text()),
         }
     }
 
@@ -161,6 +167,12 @@ impl Fields {
         user::check_password(&user.password).map_err(|e| (&self.password, e))?;
         if self.password.text() != self.repeated.text() {
             return Err((&self.repeated, "The two passwords are different."));
+        }
+        if !user::IDS.contains(&user.uid) {
+            return Err((&self.uid, user::BAD_UID));
+        }
+        if !user::IDS.contains(&user.gid) {
+            return Err((&self.gid, user::BAD_GID));
         }
         install::check_hostname(&self.hostname.text()).map_err(|e| (&self.hostname, e))
     }
@@ -496,6 +508,8 @@ impl Ui {
             "Username",
             "Password",
             "Password again",
+            "User ID",
+            "Group ID",
             "Device name",
         ];
         for (i, (entry, label)) in f.all().into_iter().zip(labels).enumerate() {
@@ -518,7 +532,7 @@ impl Ui {
                 .sync_create()
                 .build();
         }
-        grid.attach(&show, 1, 2, 1, 1);
+        grid.attach(&show, 1, 3, 1, 1);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
         content.append(&f.message);
         content.append(&grid);
@@ -1132,6 +1146,10 @@ impl Ui {
         for (i, (name, value)) in [
             ("Disk", disk.as_ref().map(describe).unwrap_or_default()),
             ("User", who),
+            (
+                "User and group ID",
+                format!("{} and {}", user.uid, user.gid),
+            ),
             ("Device name", f.hostname.text().into()),
             ("Keyboard", keyboard),
             (
@@ -1584,6 +1602,12 @@ fn entry(secret: bool) -> gtk::Entry {
 fn fields() -> Fields {
     let hostname = entry(false);
     hostname.set_text("adamite");
+    let id = || {
+        let entry = entry(false);
+        entry.set_text("1000");
+        entry.set_input_purpose(gtk::InputPurpose::Digits);
+        entry
+    };
     let message = text("");
     message.add_css_class("warning-box");
     message.set_visible(false);
@@ -1592,6 +1616,8 @@ fn fields() -> Fields {
         name: entry(false),
         password: entry(true),
         repeated: entry(true),
+        uid: id(),
+        gid: id(),
         hostname,
         message,
         suggested: RefCell::default(),

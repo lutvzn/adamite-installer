@@ -27,6 +27,8 @@ fn main() {
         full_name: full_name.clone(),
         name: name.clone(),
         password: password.trim_end_matches('\n').to_owned(),
+        uid: 1000,
+        gid: 1000,
     };
     let choices = Choices {
         disk,

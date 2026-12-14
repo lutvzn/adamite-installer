@@ -66,7 +66,8 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 3. **Disk:** one card per disk, with its name, size, and whether it's internal, USB or an SD card. Says if
    it has Windows or other partitions on it. See "Choosing a disk safely".
 4. **User:** full name, username and password. The username is suggested from the full name. The password
-   is typed twice and can be shown. The user can use `sudo` (group `wheel`), and root is locked.
+   is typed twice and can be shown. The user and group ID start as 1000 and can be changed to any number from
+   1000 to 60000, which is the range `/etc/login.defs` gives people. The image uses none of those (checked). The user can use `sudo` (group `wheel`), and root is locked.
 5. **Confirm:** repeats every choice, names the disk, and says that everything on it will be erased.
    Starting means holding the button or A for 2 seconds, so a stray tap can't do it.
 6. **Progress:** the current step in plain words, with a moving bar. No percentage unless it's a real one.
@@ -185,7 +186,8 @@ Mount the second on the `var` of the first, and then:
 
 1. Write the keyboard layout to `/etc/vconsole.conf`, where adamite-greeter reads it, the language to
    `/etc/locale.conf`, the name to `/etc/hostname`, and link `/etc/localtime` to the time zone.
-2. Create the user with the image's own `useradd`, through `chroot`. It says that there is no mail folder, which
+2. Create the user's group with the image's own `groupadd`, and then the user with its `useradd`, both
+   through `chroot` and with the chosen IDs. `useradd` alone can only give the group the user's ID. It says that there is no mail folder, which
    doesn't matter. Names the image already uses are refused, so `data/reserved-names` has them, to find out
    before the disk is erased. The first lines of `src/user.rs` say where they come from.
 3. Set the password with `chpasswd`, through its standard input.
