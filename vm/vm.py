@@ -51,6 +51,16 @@ def run(script, seconds):
     sys.exit(int(status.split()[0]))
 
 
+def touch(kind, x=0, y=0):
+    """A finger at a place on the screen, in pixels of 1920 by 1080."""
+    slot = {"type": "mtt", "data": {"type": kind, "slot": 0, "tracking-id": 1 if kind != "end" else -1}}
+    place = [
+        {"type": "mtt", "data": {"type": "data", "slot": 0, "tracking-id": 1, "axis": axis, "value": value}}
+        for axis, value in [("x", x * 32767 // 1920), ("y", y * 32767 // 1080)]
+    ]
+    return "input-send-event", {"events": [slot] + (place if kind != "end" else [])}
+
+
 plain = {" ": "spc", "-": "minus", "/": "slash", ".": "dot"}
 command, *args = sys.argv[1:]
 if command == "run":
@@ -61,5 +71,16 @@ elif command == "key":
     qmp(*map(key, args))
 elif command == "type":
     qmp(*[key(plain.get(c, f"shift-{c.lower()}" if c.isupper() else c)) for c in args[0]])
+elif command in ("tap", "hold"):
+    # tap X Y..., or hold X Y SECONDS
+    if command == "hold":
+        points, seconds = [args[:2]], float(args[2])
+    else:
+        points, seconds = list(zip(args[::2], args[1::2])), 0.05
+    for x, y in points:
+        qmp(touch("begin", int(x), int(y)))
+        time.sleep(seconds)
+        qmp(touch("end"))
+        time.sleep(0.15)
 elif command == "quit":
     qmp(("quit", {}))

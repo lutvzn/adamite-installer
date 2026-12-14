@@ -34,6 +34,7 @@ fn main() {
         layout: layout.clone(),
         variant: String::new(),
         time_zone: time_zone.clone(),
+        hostname: "adamite".into(),
     };
     if let Err(failure) = install(&choices, |step| println!("{step:?}")) {
         eprintln!("{failure:?}");

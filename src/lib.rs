@@ -1,5 +1,10 @@
 //! Adamite's installer. See HANDOFF.md.
 
 pub mod disk;
+pub mod gamepad;
 pub mod install;
+pub mod keyboard;
+pub mod lists;
+pub mod machine;
+pub mod ui;
 pub mod user;

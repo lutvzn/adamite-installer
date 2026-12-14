@@ -36,6 +36,19 @@ impl Disk {
         format!("{}-part{number}", self.path())
     }
 
+    /// This disk as it is now. An installation that failed leaves other things on it.
+    pub fn refreshed(&self) -> Option<Self> {
+        list()
+            .ok()?
+            .into_iter()
+            .find(|disk| self.is_same_device(disk))
+    }
+
+    fn is_same_device(&self, other: &Self) -> bool {
+        let id = |disk: &Self| (disk.seq, disk.size, disk.model.clone(), disk.serial.clone());
+        id(self) == id(other)
+    }
+
     /// Whether this is still the disk the user chose, with the same things on it.
     pub fn is_unchanged(&self) -> Result<bool, String> {
         Ok(list()?.contains(self))
@@ -212,6 +225,13 @@ mod tests {
         assert!(!disks(&[]).contains(chosen));
         assert!(!disks(&[device(2)]).contains(chosen));
         assert!(!disks(&[with("serial", json!("S2"))]).contains(chosen));
+        // After a failed installation it's the same device, but not the same content.
+        let half = &disks(&[with(
+            "children",
+            json!([part("vfat", "EFI System", json!([]))]),
+        )])[0];
+        assert!(half != chosen && half.is_same_device(chosen));
+        assert!(!disks(&[device(2)])[0].is_same_device(chosen));
     }
 
     #[test]

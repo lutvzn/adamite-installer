@@ -6,7 +6,7 @@ use std::{
     io::Write,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 
 const SOURCE: &str = "oci:/run/install/repo/adamite:adamite";
@@ -22,6 +22,8 @@ pub struct Choices {
     pub variant: String,
     /// Such as "America/Sao_Paulo".
     pub time_zone: String,
+    /// The name of the device.
+    pub hostname: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,27 +42,46 @@ pub struct Failure {
 }
 
 pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), Failure> {
-    let mut disk_changed = false;
-    run(choices, &mut on_step, &mut disk_changed).map_err(|reason| {
+    let mut reached = Step::Checking;
+    let result = stay_awake().and_then(|_awake| {
+        run(choices, &mut |step| {
+            reached = step;
+            on_step(step);
+        })
+    });
+    result.map_err(|details| {
+        eprintln!("{reached:?}: {details}");
+        log(&format!("\nFAILED: {details}"));
         // So that trying again doesn't find the disk in use.
         let _ = unmount();
         Failure {
-            reason,
-            disk_changed,
+            reason: match reached {
+                // Nothing has run yet, so this is already in plain words.
+                Step::Checking => details,
+                Step::Copying => {
+                    "Copying Adamite to the disk didn't work. The disk or the USB stick may be \
+                                  damaged, or one of them was unplugged."
+                        .into()
+                }
+                Step::SettingUp => {
+                    "Adamite was copied, but setting up your user didn't work.".into()
+                }
+                Step::Finishing => {
+                    "Adamite was copied, but the disk couldn't be closed properly.".into()
+                }
+            },
+            disk_changed: reached != Step::Checking,
         }
     })
 }
 
-fn run(
-    choices: &Choices,
-    on_step: &mut impl FnMut(Step),
-    disk_changed: &mut bool,
-) -> Result<(), String> {
+fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> {
     on_step(Step::Checking);
+    File::create(LOG).map_err(|e| format!("{LOG}: {e}"))?;
     choices.user.check()?;
+    check_hostname(&choices.hostname)?;
     check_layout(&choices.layout, &choices.variant)?;
     check_time_zone(&choices.time_zone)?;
-    File::create(LOG).map_err(|e| format!("{LOG}: {e}"))?;
     unmount()?;
     // bootc reads this from the system it runs on, even when it installs another one. The ISO has none,
     // so Fedora's installer writes one too. This is what Adamite's image has.
@@ -75,7 +96,6 @@ fn run(
     }
 
     on_step(Step::Copying);
-    *disk_changed = true;
     command("bootc", &bootc_args(&choices.disk.path()), None)?;
 
     on_step(Step::SettingUp);
@@ -90,6 +110,36 @@ fn run(
 
     on_step(Step::Finishing);
     unmount()
+}
+
+/// Keeps the PC from sleeping or turning off, also when the lid closes or someone presses the power button,
+/// until this is dropped.
+struct Awake(Child);
+
+fn stay_awake() -> Result<Awake, String> {
+    // `cat` ends when its input closes, so also if the installer crashes.
+    Command::new("systemd-inhibit")
+        .args([
+            "--what=sleep:idle:shutdown:handle-lid-switch:handle-power-key",
+            "--who=Adamite",
+        ])
+        .args(["--why=Installing", "--mode=block", "cat"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map(Awake)
+        .map_err(|e| format!("systemd-inhibit: {e}"))
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+/// Whether the ISO has Adamite on it.
+pub fn has_source() -> bool {
+    Path::new("/run/install/repo/adamite/index.json").is_file()
 }
 
 fn bootc_args(disk: &str) -> [&str; 11] {
@@ -131,7 +181,7 @@ fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
         &vconsole(&choices.layout, &choices.variant, &keymaps),
     )?;
     write(&etc.join("locale.conf"), "LANG=en_US.UTF-8\n")?;
-    write(&etc.join("hostname"), "adamite\n")?;
+    write(&etc.join("hostname"), &format!("{}\n", choices.hostname))?;
     let zone = format!("usr/share/zoneinfo/{}", choices.time_zone);
     if !root.join(&zone).is_file() {
         return Err(format!(
@@ -196,6 +246,17 @@ fn vconsole(layout: &str, variant: &str, keymaps: &Path) -> String {
     file
 }
 
+pub fn check_hostname(name: &str) -> Result<(), &'static str> {
+    let plain = name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if name.is_empty() || name.len() > 63 || !plain || name.starts_with('-') || name.ends_with('-')
+    {
+        return Err("The device name can only have small letters, digits, and - in between.");
+    }
+    Ok(())
+}
+
 fn check_layout(layout: &str, variant: &str) -> Result<(), String> {
     let plain = |s: &str| {
         s.chars()
@@ -241,6 +302,12 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
 fn text(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| format!("{}: strange name", path.display()))
+}
+
+fn log(line: &str) {
+    if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(LOG) {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 /// Runs a program and adds what it prints to the log. What goes to its input is never logged.
@@ -309,6 +376,10 @@ mod tests {
 
     #[test]
     fn refuses_bad_choices() {
+        assert!(check_hostname("my-ally2").is_ok());
+        for bad in ["", "-x", "x-", "My PC", "a.b", "x\ny", &"a".repeat(64)] {
+            assert!(check_hostname(bad).is_err(), "{bad}");
+        }
         assert!(check_layout("br", "").is_ok());
         assert!(check_layout("us", "dvorak-alt-intl").is_ok());
         assert!(check_layout("", "").is_err());

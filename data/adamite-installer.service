@@ -1,0 +1,19 @@
+[Unit]
+Description=Adamite's installer
+Wants=systemd-logind.service
+After=systemd-logind.service plymouth-quit.service dbus.socket
+# If the window can't open, or crashes, Fedora's installer is still there.
+OnFailure=anaconda.target
+OnFailureJobMode=isolate
+
+[Service]
+WorkingDirectory=/root
+# The second folder turns off GNOME's shortcuts, such as the one that closes a window.
+Environment=HOME=/root LANG=C.UTF-8 GIO_USE_VFS=local XDG_DATA_DIRS=/usr/share/anaconda/window-manager:/usr/share
+# Drawing without the graphics card is fast enough, and can't fail because of its driver.
+Environment=GSK_RENDERER=cairo
+# Fedora leaves the driver for most game controllers off the ISO. Its version has to match the kernel.
+ExecStartPre=-/usr/bin/modprobe ff-memless
+ExecStartPre=-/usr/bin/insmod /usr/lib/adamite-installer/%v/xpad.ko.xz
+ExecStart=/usr/libexec/anaconda/run-in-new-session --user root --service anaconda --session-type wayland \
+    --session-class user --vt 6 gnome-kiosk --wayland --no-x11 /usr/bin/adamite-installer

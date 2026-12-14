@@ -14,22 +14,42 @@ pub struct User {
 impl User {
     pub fn check(&self) -> Result<(), &'static str> {
         check_name(&self.name)?;
-        // These would end the field in /etc/passwd, or the part of it that is the name.
-        if self
-            .full_name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, ':' | ','))
-        {
-            return Err("The full name can't have a colon or a comma.");
-        }
-        if self.password.is_empty() {
-            return Err("Choose a password.");
-        }
-        if self.password.chars().any(char::is_control) {
-            return Err("The password has a character that can't be typed when logging in.");
-        }
-        Ok(())
+        check_full_name(&self.full_name)?;
+        check_password(&self.password)
     }
+}
+
+pub fn check_full_name(name: &str) -> Result<(), &'static str> {
+    // These would end the field in /etc/passwd, or the part of it that is the name.
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, ':' | ','))
+    {
+        return Err("The full name can't have a colon or a comma.");
+    }
+    Ok(())
+}
+
+pub fn check_password(password: &str) -> Result<(), &'static str> {
+    if password.is_empty() {
+        return Err("Choose a password.");
+    }
+    if password.chars().any(char::is_control) {
+        return Err("The password has a character that can't be typed when logging in.");
+    }
+    Ok(())
+}
+
+/// The first name in small letters, without accents. Empty if nothing is left of it.
+pub fn suggest_name(full_name: &str) -> String {
+    let first = full_name.split_whitespace().next().unwrap_or_default();
+    // Splits an é into an e and its accent.
+    let plain = gtk::glib::normalize(first, gtk::glib::NormalizeMode::Default).to_ascii_lowercase();
+    plain
+        .chars()
+        .filter(char::is_ascii_lowercase)
+        .take(32)
+        .collect()
 }
 
 pub fn check_name(name: &str) -> Result<(), &'static str> {
@@ -81,6 +101,19 @@ mod tests {
             &"a".repeat(33),
         ] {
             assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn suggestions() {
+        for (full_name, name) in [
+            ("Ana Souza", "ana"),
+            ("  José  da Silva", "jose"),
+            ("O'Neil", "oneil"),
+            ("", ""),
+            ("李", ""),
+        ] {
+            assert_eq!(suggest_name(full_name), name);
         }
     }
 

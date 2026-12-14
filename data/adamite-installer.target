@@ -1,0 +1,7 @@
+# The boot menu entry "Install Adamite" starts this instead of anaconda.target, with systemd.unit=.
+[Unit]
+Description=Adamite's installer
+Requires=basic.target
+After=basic.target
+Wants=adamite-installer.service plymouth-quit.service
+AllowIsolate=yes
