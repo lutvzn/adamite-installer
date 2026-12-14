@@ -1087,9 +1087,13 @@ impl Ui {
     fn show_battery(&self, battery: Option<machine::Battery>) {
         self.battery.set_visible(battery.is_some());
         if let Some(battery) = battery {
-            let charging = if battery.charging { ", charging" } else { "" };
+            let power = if battery.plugged_in {
+                ", plugged in"
+            } else {
+                ""
+            };
             self.battery
-                .set_label(&format!("Battery {}%{charging}", battery.percent));
+                .set_label(&format!("Battery {}%{power}", battery.percent));
         }
     }
 

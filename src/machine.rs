@@ -45,12 +45,12 @@ fn refuses(state: &str, key: impl Fn() -> String) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Battery {
     pub percent: u8,
-    pub charging: bool,
+    pub plugged_in: bool,
 }
 
 impl Battery {
     pub fn is_low(self) -> bool {
-        self.percent < 30 && !self.charging
+        self.percent < 30 && !self.plugged_in
     }
 }
 
@@ -67,7 +67,7 @@ fn battery_in(folder: &Path) -> Option<Battery> {
         }
         Some(Battery {
             percent: read("capacity").trim().parse().ok()?,
-            charging: read("status").trim() != "Discharging",
+            plugged_in: read("status").trim() != "Discharging",
         })
     })
 }
@@ -130,7 +130,7 @@ mod tests {
         assert!(battery.is_low());
         assert!(
             !Battery {
-                charging: true,
+                plugged_in: true,
                 ..battery
             }
             .is_low()
