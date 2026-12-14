@@ -42,7 +42,7 @@ checkbutton:focus-visible {
   font-size: 14pt;
 }
 
-.bar-button.open {
+.typing .bar-button.opens-keys {
   background: rgb(64 224 208 / 25%);
 }
 
@@ -136,7 +136,7 @@ button.start overlay {
 }
 
 .filling > trough > progress {
-  background: #ff938c;
+  background: rgb(255 147 140 / 35%);
 }
 
 .log {
@@ -189,6 +189,18 @@ button.key > :not(popover) {
 
 .badged > .badge {
   margin: 0 12px 0 0;
+}
+
+/* Only where the button does what it says: B closes the keyboard while that's open, and A presses
+   what has the focus. */
+.typing .badged > .back + .badge,
+window:not(.typing) .badged > .opens-keys + .badge,
+.badged > .start:not(:focus) + .badge {
+  opacity: 0;
+}
+
+.badged > .suggested-action + .badge {
+  color: #121716;
 }
 
 .badge.letters {

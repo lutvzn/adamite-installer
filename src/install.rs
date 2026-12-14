@@ -280,9 +280,9 @@ fn check_time_zone(zone: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Also what bootc leaves mounted when it's done.
+/// Also what bootc leaves mounted: the first when it's done, the second when it fails.
 fn unmount() -> Result<(), String> {
-    for place in [TARGET, "/run/bootc/storage"] {
+    for place in [TARGET, "/run/bootc/storage", "/run/bootc/mounts/rootfs"] {
         let mounts =
             fs::read_to_string("/proc/mounts").map_err(|e| format!("/proc/mounts: {e}"))?;
         if mounts

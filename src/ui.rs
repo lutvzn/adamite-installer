@@ -216,9 +216,11 @@ pub fn open() {
     titles.append(&title);
     titles.append(&progress);
     let back = bar_button("Back");
+    back.add_css_class("back");
     let next = bar_button("Next");
     next.add_css_class("suggested-action");
     let keyboard = bar_button("Keyboard");
+    keyboard.add_css_class("opens-keys");
     let end = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     end.append(&badged(&keyboard, Button::B));
     end.append(&badged(&next, Button::Menu));
@@ -966,11 +968,7 @@ impl Ui {
     fn show_keys(self: &Rc<Self>, show: bool) {
         self.footer.set_visible(!show);
         self.keys.set_reveal_child(show);
-        if show {
-            self.keyboard.add_css_class("open");
-        } else {
-            self.keyboard.remove_css_class("open");
-        }
+        set_class(&self.window, "typing", show);
     }
 
     /// Looks at what can change while the window is open: disks, the battery and the controls.
@@ -1298,7 +1296,11 @@ impl Ui {
                 if button == Button::Released {
                     ui.hold(false);
                     controller(button);
-                } else if !ui.keys.reveals_child() {
+                    return;
+                }
+                // Also after a button that opens another page.
+                ui.window.set_focus_visible(true);
+                if !ui.keys.reveals_child() {
                     ui.navigate(button);
                 } else if button == Button::B {
                     ui.show_keys(false);
