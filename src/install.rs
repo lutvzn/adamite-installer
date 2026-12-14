@@ -1,0 +1,341 @@
+//! Erases the disk and installs Adamite on it. Runs as root, on the ISO.
+
+use crate::{disk::Disk, user::User};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+const SOURCE: &str = "oci:/run/install/repo/adamite:adamite";
+const UPDATES: &str = "ghcr.io/lutvzn/adamite:experimental";
+const TARGET: &str = "/run/adamite-target";
+pub const LOG: &str = "/run/adamite-installer.log";
+
+pub struct Choices {
+    pub disk: Disk,
+    pub user: User,
+    /// An X keyboard layout and its variant, such as "br" and "". The variant is often empty.
+    pub layout: String,
+    pub variant: String,
+    /// Such as "America/Sao_Paulo".
+    pub time_zone: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Checking,
+    Copying,
+    SettingUp,
+    Finishing,
+}
+
+#[derive(Debug)]
+pub struct Failure {
+    pub reason: String,
+    /// Whether the disk may have been erased already.
+    pub disk_changed: bool,
+}
+
+pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), Failure> {
+    let mut disk_changed = false;
+    run(choices, &mut on_step, &mut disk_changed).map_err(|reason| {
+        // So that trying again doesn't find the disk in use.
+        let _ = unmount();
+        Failure {
+            reason,
+            disk_changed,
+        }
+    })
+}
+
+fn run(
+    choices: &Choices,
+    on_step: &mut impl FnMut(Step),
+    disk_changed: &mut bool,
+) -> Result<(), String> {
+    on_step(Step::Checking);
+    choices.user.check()?;
+    check_layout(&choices.layout, &choices.variant)?;
+    check_time_zone(&choices.time_zone)?;
+    File::create(LOG).map_err(|e| format!("{LOG}: {e}"))?;
+    unmount()?;
+    // bootc reads this from the system it runs on, even when it installs another one. The ISO has none,
+    // so Fedora's installer writes one too. This is what Adamite's image has.
+    write(
+        Path::new("/etc/ostree/prepare-root.conf"),
+        "[composefs]\nenabled = yes\n[sysroot]\nreadonly = true\n",
+    )?;
+    if !choices.disk.is_unchanged()? {
+        return Err(
+            "The disk isn't there any more, or something on it changed. Choose it again.".into(),
+        );
+    }
+
+    on_step(Step::Copying);
+    *disk_changed = true;
+    command("bootc", &bootc_args(&choices.disk.path()), None)?;
+
+    on_step(Step::SettingUp);
+    // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
+    fs::create_dir_all(TARGET).map_err(|e| format!("{TARGET}: {e}"))?;
+    command("mount", &[&choices.disk.partition(3), TARGET], None)?;
+    let root = deployment(Path::new(TARGET))?;
+    // /var is shared between all versions of the system, so it isn't part of this one.
+    let var = format!("{TARGET}/ostree/deploy/default/var");
+    command("mount", &["--bind", &var, text(&root.join("var"))?], None)?;
+    configure(&root, choices)?;
+
+    on_step(Step::Finishing);
+    unmount()
+}
+
+fn bootc_args(disk: &str) -> [&str; 11] {
+    [
+        "install",
+        "to-disk",
+        "--wipe",
+        "--filesystem",
+        "btrfs",
+        "--source-imgref",
+        SOURCE,
+        "--target-imgref",
+        UPDATES,
+        "--skip-fetch-check",
+        disk,
+    ]
+}
+
+/// The folder with the system that was just installed. There is only one.
+fn deployment(target: &Path) -> Result<PathBuf, String> {
+    let folder = target.join("ostree/deploy/default/deploy");
+    let mut found = fs::read_dir(&folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.is_dir());
+    match (found.next(), found.next()) {
+        (Some(path), None) => Ok(path),
+        _ => Err(format!("{}: expected one system", folder.display())),
+    }
+}
+
+/// Everything bootc leaves out: the user, the keyboard, the time zone and the language.
+fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
+    let chroot = |args: &[&str], input| command("chroot", &[&[text(root)?], args].concat(), input);
+    let etc = root.join("etc");
+    let keymaps = root.join("usr/lib/kbd/keymaps/xkb");
+    write(
+        &etc.join("vconsole.conf"),
+        &vconsole(&choices.layout, &choices.variant, &keymaps),
+    )?;
+    write(&etc.join("locale.conf"), "LANG=en_US.UTF-8\n")?;
+    write(&etc.join("hostname"), "adamite\n")?;
+    let zone = format!("usr/share/zoneinfo/{}", choices.time_zone);
+    if !root.join(&zone).is_file() {
+        return Err(format!(
+            "Adamite doesn't have the time zone {}.",
+            choices.time_zone
+        ));
+    }
+    symlink(format!("../{zone}"), etc.join("localtime"))
+        .map_err(|e| format!("/etc/localtime: {e}"))?;
+
+    let user = &choices.user;
+    fs::create_dir_all(root.join("var/home")).map_err(|e| format!("/var/home: {e}"))?;
+    chroot(
+        &[
+            "useradd",
+            "--create-home",
+            "--groups",
+            "wheel",
+            "--comment",
+            &user.full_name,
+            "--",
+            &user.name,
+        ],
+        None,
+    )?;
+    let password = format!(
+        "{}:{}
+",
+        user.name, user.password
+    );
+    chroot(&["chpasswd"], Some(&password))?;
+
+    // Everything written above has the wrong SELinux label, and the new system would refuse to read it.
+    // The ISO's own setfiles doesn't know all labels of the image, so use the image's.
+    chroot(
+        &[
+            "setfiles",
+            "/etc/selinux/targeted/contexts/files/file_contexts",
+            "/etc",
+            "/var",
+        ],
+        None,
+    )
+}
+
+/// adamite-greeter and the desktops read XKBLAYOUT, and the text console KEYMAP. Not every layout has a
+/// console version. Without one, the console stays US.
+fn vconsole(layout: &str, variant: &str, keymaps: &Path) -> String {
+    let keymap = if variant.is_empty() {
+        layout.to_owned()
+    } else {
+        format!("{layout}-{variant}")
+    };
+    let mut file = String::new();
+    if keymaps.join(format!("{keymap}.map.gz")).is_file() {
+        file += &format!("KEYMAP={keymap}\n");
+    }
+    file += &format!("XKBLAYOUT={layout}\n");
+    if !variant.is_empty() {
+        file += &format!("XKBVARIANT={variant}\n");
+    }
+    file
+}
+
+fn check_layout(layout: &str, variant: &str) -> Result<(), String> {
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    };
+    if layout.is_empty() || !plain(layout) || !plain(variant) {
+        return Err("This keyboard layout doesn't exist.".into());
+    }
+    Ok(())
+}
+
+fn check_time_zone(zone: &str) -> Result<(), String> {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+    };
+    if !zone.split('/').all(plain) || !Path::new("/usr/share/zoneinfo").join(zone).is_file() {
+        return Err("This time zone doesn't exist.".into());
+    }
+    Ok(())
+}
+
+/// Also what bootc leaves mounted when it's done.
+fn unmount() -> Result<(), String> {
+    for place in [TARGET, "/run/bootc/storage"] {
+        let mounts =
+            fs::read_to_string("/proc/mounts").map_err(|e| format!("/proc/mounts: {e}"))?;
+        if mounts
+            .lines()
+            .any(|line| line.split(' ').nth(1) == Some(place))
+        {
+            command("umount", &["--recursive", place], None)?;
+        }
+    }
+    Ok(())
+}
+
+fn write(path: &Path, content: &str) -> Result<(), String> {
+    fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn text(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("{}: strange name", path.display()))
+}
+
+/// Runs a program and adds what it prints to the log. What goes to its input is never logged.
+fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("{program}: {e}");
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(LOG)
+        .map_err(error)?;
+    writeln!(log, "\n> {program} {}", args.join(" ")).map_err(error)?;
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(log.try_clone().map_err(error)?)
+        .stderr(log)
+        .spawn()
+        .map_err(error)?;
+    // Wait even if the program closed its input, because its exit status says why.
+    let written = match (input, child.stdin.take()) {
+        (Some(input), Some(mut stdin)) => stdin.write_all(input.as_bytes()),
+        _ => Ok(()),
+    };
+    let status = child.wait().map_err(error)?;
+    if !status.success() {
+        return Err(format!(
+            "{program} {} failed ({status})",
+            args.first().unwrap_or(&"")
+        ));
+    }
+    written.map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_bootc_arguments() {
+        assert_eq!(
+            bootc_args("/dev/disk/by-diskseq/4").join(" "),
+            "install to-disk --wipe --filesystem btrfs --source-imgref oci:/run/install/repo/adamite:adamite \
+             --target-imgref ghcr.io/lutvzn/adamite:experimental --skip-fetch-check /dev/disk/by-diskseq/4"
+        );
+    }
+
+    #[test]
+    fn keyboard_file() {
+        let keymaps = std::env::temp_dir().join(format!("adamite-keymaps-{}", std::process::id()));
+        fs::create_dir_all(&keymaps).unwrap();
+        fs::write(keymaps.join("br.map.gz"), "").unwrap();
+        fs::write(keymaps.join("us-intl.map.gz"), "").unwrap();
+        assert_eq!(vconsole("br", "", &keymaps), "KEYMAP=br\nXKBLAYOUT=br\n");
+        assert_eq!(
+            vconsole("us", "intl", &keymaps),
+            "KEYMAP=us-intl\nXKBLAYOUT=us\nXKBVARIANT=intl\n"
+        );
+        assert_eq!(vconsole("ru", "", &keymaps), "XKBLAYOUT=ru\n");
+        fs::remove_dir_all(keymaps).unwrap();
+    }
+
+    #[test]
+    fn refuses_bad_choices() {
+        assert!(check_layout("br", "").is_ok());
+        assert!(check_layout("us", "dvorak-alt-intl").is_ok());
+        assert!(check_layout("", "").is_err());
+        assert!(check_layout("us\nKEYMAP=x", "").is_err());
+        assert!(check_layout("us", "../x").is_err());
+        assert!(check_time_zone("UTC").is_ok());
+        for bad in [
+            "",
+            "Nowhere/Town",
+            "/etc/passwd",
+            "../../../etc/passwd",
+            "America",
+        ] {
+            assert!(check_time_zone(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn finds_the_only_system() {
+        let target = std::env::temp_dir().join(format!("adamite-target-{}", std::process::id()));
+        let folder = target.join("ostree/deploy/default/deploy");
+        assert!(deployment(&target).is_err());
+        fs::create_dir_all(folder.join("abc.0")).unwrap();
+        fs::write(folder.join("abc.0.origin"), "").unwrap();
+        assert_eq!(deployment(&target), Ok(folder.join("abc.0")));
+        fs::create_dir(folder.join("def.0")).unwrap();
+        assert!(deployment(&target).is_err());
+        fs::remove_dir_all(target).unwrap();
+    }
+}
