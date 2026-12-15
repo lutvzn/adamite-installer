@@ -457,12 +457,32 @@ impl Ui {
 
     fn welcome_page(&self) -> gtk::Widget {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        // From res/branding in Adamite's repository, with white letters for a dark background.
+        let wordmark = gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!(
+            "../data/adamite-wordmark.png"
+        )))
+        .expect("the wordmark is a PNG");
+        let picture = gtk::Picture::builder()
+            .paintable(&wordmark)
+            .alternative_text("Adamite")
+            .build();
+        // The picture is as wide as there's room for, and as high as that needs.
+        content.append(
+            &adw::Clamp::builder()
+                .maximum_size(280)
+                .child(&picture)
+                .css_classes(["wordmark"])
+                .build(),
+        );
         content.append(&text(
             "This erases one disk of this device and installs Adamite on it. Nothing is erased before you \
              have answered a few questions and confirmed the last one.",
         ));
         content.append(&self.problems);
-        let controls = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let controls = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["card", "controls"])
+            .build();
         for (class, name, how) in [
             (
                 "touch",
@@ -480,26 +500,41 @@ impl Ui {
                 "Move with Tab and the arrow keys, choose with Enter.",
             ),
         ] {
-            let card = gtk::Box::builder()
-                .orientation(gtk::Orientation::Vertical)
-                .spacing(6)
-                .css_classes(["card", "control", class])
+            let row = gtk::Box::builder()
+                .spacing(14)
+                .css_classes(["control", class])
                 .build();
-            card.append(
+            let tick = gtk::Image::builder()
+                .icon_name("object-select-symbolic")
+                .valign(gtk::Align::Center)
+                .css_classes(["tick"])
+                .build();
+            row.append(&tick);
+            let words = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .hexpand(true)
+                .build();
+            words.append(
                 &gtk::Label::builder()
                     .label(name)
-                    .css_classes(["title-4"])
+                    .xalign(0.0)
+                    .css_classes(["heading"])
                     .build(),
             );
-            card.append(&text(how));
+            let how = text(how);
+            how.add_css_class("dim-label");
+            words.append(&how);
+            row.append(&words);
             // What isn't there is faint. Reading that takes more than color.
-            card.append(
+            row.append(
                 &gtk::Label::builder()
                     .label("Not connected")
+                    .valign(gtk::Align::Center)
                     .css_classes(["missing"])
                     .build(),
             );
-            controls.append(&card);
+            controls.append(&row);
         }
         content.append(&controls);
         page("", &content)

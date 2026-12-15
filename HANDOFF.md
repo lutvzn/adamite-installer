@@ -57,7 +57,8 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 
 **Screens**, in this order. Back works on all of them until the installation starts:
 
-1. **Welcome:** says what will happen, and shows which controls work. Lists anything that would stop the
+1. **Welcome:** Adamite's wordmark, what will happen, and a checklist of the controls that work. The
+   wordmark is `res/branding/adamite-wordmark-dark.png` from Adamite's repository, copied to `data/`. Lists anything that would stop the
    installation, such as no suitable disk or too little memory, before asking any questions.
 2. **Keyboard, then time zone:** two pages, each with a list that fills a second one, because both don't fit on a
    7-inch screen. The layout is for physical keyboards, and starts as US. It also applies to the installer itself,

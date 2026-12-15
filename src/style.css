@@ -77,17 +77,41 @@ row .disk {
   padding: 12px 0;
 }
 
-.control {
-  padding: 12px 14px;
+.wordmark {
+  margin: 6px 0;
 }
 
-/* What isn't connected is faint, and says so. */
-.control > :not(.missing) {
-  opacity: 0.45;
+/* Which controls work: a ticked circle, or an empty one that says it's missing. */
+.control {
+  padding: 12px 16px;
+}
+
+.control + .control {
+  border-top: 1px solid rgb(255 255 255 / 7%);
+}
+
+.control .tick {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 2px solid rgb(255 255 255 / 25%);
+  color: transparent;
+}
+
+.control > :not(.tick):not(.missing) {
+  opacity: 0.6;
 }
 
 .control .missing {
   opacity: 0.8;
+}
+
+.has-touch .touch .tick,
+.gamepad .controller .tick,
+.has-physical .physical .tick {
+  border-color: #40e0d0;
+  background: #40e0d0;
+  color: #121716;
 }
 
 .has-touch .touch > *,
