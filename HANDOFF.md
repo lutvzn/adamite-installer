@@ -133,6 +133,23 @@ A mistake here destroys someone's files, so these rules come before looks and co
 
 ## Starting on the ISO
 
+**Since 2026-12-15, Adamite's own ISO starts a live Adamite in niri instead** (`files/fedora-bootc/live/` and
+`.github/scripts/build-iso.sh` in Adamite's repository). The installer comes from adamite-pkgs as an RPM, opens
+at login as root through sudo, and finds the image through a link from `/run/install/repo` to the ISO. Fedora's
+installer is the second boot entry. Two things differ from Fedora's ISO, and the code handles both:
+
+- **SELinux is enforcing** there. `bootc` can only enter `install_t` when started from the user's session
+  (`unconfined_t`), which is how the window starts it. `chpasswd` can only replace `/etc/shadow` after `/etc` has
+  its labels again, so `configure` relabels `/etc` before it, and everything again at the end.
+- **The window needs an app ID** (`adamite-installer`, set in `main.rs`), so Adamite's niri controller service can
+  leave the controller to the installer.
+
+Checked in a VM on 2026-12-15: the live ISO opens the installer, a virtual controller reaches it and not niri,
+an installation from the live session (with `examples/install`, started as the live user) finishes, and the new
+system lets the user log in, with no failed services or SELinux denials.
+
+What follows describes the older way, this repository's `build-iso.sh`, which puts the installer on Fedora's ISO.
+
 `build-iso.sh` does this to a finished ISO:
 
 - Everything is in **`images/product.img`**. Fedora's ISO copies its contents over the installer's system at

@@ -216,24 +216,22 @@ fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
         ],
         None,
     )?;
+    // Everything written here gets the wrong SELinux label, and the new system would refuse to read it.
+    // The ISO's own setfiles doesn't know all labels of the image, so use the image's.
+    let relabel = |paths: &[&str]| {
+        let file_contexts = "/etc/selinux/targeted/contexts/files/file_contexts";
+        chroot(&[&["setfiles", file_contexts], paths].concat(), None)
+    };
+    // useradd left /etc/shadow labeled like /etc. Where SELinux is enforcing, as in the live system,
+    // chpasswd may only replace it once it has its own label again.
+    relabel(&["/etc"])?;
     let password = format!(
         "{}:{}
 ",
         user.name, user.password
     );
     chroot(&["chpasswd"], Some(&password))?;
-
-    // Everything written above has the wrong SELinux label, and the new system would refuse to read it.
-    // The ISO's own setfiles doesn't know all labels of the image, so use the image's.
-    chroot(
-        &[
-            "setfiles",
-            "/etc/selinux/targeted/contexts/files/file_contexts",
-            "/etc",
-            "/var",
-        ],
-        None,
-    )
+    relabel(&["/etc", "/var"])
 }
 
 /// adamite-greeter and the desktops read XKBLAYOUT, and the text console KEYMAP. Not every layout has a
