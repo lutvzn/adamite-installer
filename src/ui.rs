@@ -438,9 +438,12 @@ impl Ui {
             "../data/adamite-wordmark.png"
         )))
         .expect("the wordmark is a PNG");
+        // A scrolled page gets only its minimum height when the window is short, as on a 7-inch screen at
+        // 2.25 times the size, so without one the picture shrank to a few pixels.
         let picture = gtk::Picture::builder()
             .paintable(&wordmark)
             .alternative_text("Adamite")
+            .height_request(48)
             .build();
         // The picture is as wide as there's room for, and as high as that needs.
         content.append(
