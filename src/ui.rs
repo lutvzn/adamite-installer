@@ -32,7 +32,6 @@ enum Page {
     Installing,
     Done,
     Failed,
-    Power,
 }
 
 impl Page {
@@ -57,7 +56,6 @@ impl Page {
             Self::Installing => "Installing Adamite",
             Self::Done => "Adamite is installed",
             Self::Failed => "Adamite wasn't installed",
-            Self::Power => "Power",
         }
     }
 
@@ -191,8 +189,6 @@ struct Ui {
     window: adw::Window,
     stack: gtk::Stack,
     page: Cell<Page>,
-    /// Where the power page came from.
-    before_power: Cell<Page>,
     title: gtk::Label,
     progress: gtk::Label,
     back: gtk::Button,
@@ -245,6 +241,8 @@ pub fn open() {
     let end = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     end.append(&badged(&keyboard, Button::B));
     end.append(&badged(&next, Button::Menu));
+    let power = corner_button("system-shutdown-symbolic", "Power");
+    end.append(&power);
     let bar = gtk::CenterBox::builder()
         .start_widget(&badged(&back, Button::B))
         .center_widget(&titles)
@@ -257,10 +255,8 @@ pub fn open() {
         // Or a page would have to be as high as the highest one, also above the touch keyboard.
         .vhomogeneous(false)
         .build();
-    let power = bar_button("Power");
     let battery = gtk::Label::builder().css_classes(["dim-label"]).build();
     let footer = gtk::Box::builder().spacing(12).css_classes(["bar"]).build();
-    footer.append(&power);
     footer.append(&battery);
     let keys = gtk::Revealer::builder()
         .transition_type(gtk::RevealerTransitionType::SlideUp)
@@ -301,7 +297,6 @@ pub fn open() {
         window,
         stack,
         page: Cell::new(Page::Welcome),
-        before_power: Cell::new(Page::Welcome),
         title,
         progress,
         back,
@@ -434,25 +429,6 @@ impl Ui {
         add(Page::Done, &page("", &done));
 
         add(Page::Failed, &self.failed_page());
-
-        let power = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(12)
-            .valign(gtk::Align::Center)
-            .vexpand(true)
-            .build();
-        for (label, command) in [("Restart", "reboot"), ("Turn off", "poweroff")] {
-            let button = choice_button(label);
-            button.connect_clicked(move |_| systemctl(command));
-            power.append(&button);
-        }
-        add(
-            Page::Power,
-            &page(
-                "Nothing has been installed. You can start again at any time.",
-                &power,
-            ),
-        );
     }
 
     fn welcome_page(&self) -> gtk::Widget {
@@ -667,7 +643,7 @@ impl Ui {
         self.power.connect_clicked(glib::clone!(
             #[strong]
             ui,
-            move |_| ui.go(Page::Power)
+            move |_| ui.power_menu()
         ));
         self.keyboard.connect_clicked(glib::clone!(
             #[strong]
@@ -915,7 +891,9 @@ impl Ui {
     }
 
     fn escape(self: &Rc<Self>) {
-        if self.keys.reveals_child() {
+        if let Some(menu) = self.window.visible_dialog() {
+            menu.close();
+        } else if self.keys.reveals_child() {
             self.show_keys(false);
         } else if self.back.is_visible() {
             self.go_back();
@@ -923,11 +901,7 @@ impl Ui {
     }
 
     fn go_back(self: &Rc<Self>) {
-        let page = match self.page.get() {
-            Page::Power => Some(self.before_power.get()),
-            page => page.step(-1),
-        };
-        if let Some(page) = page {
+        if let Some(page) = self.page.get().step(-1) {
             self.go(page);
         }
     }
@@ -954,14 +928,68 @@ impl Ui {
         }
     }
 
+    /// Covers the window with the power choices, as in adamite-greeter.
+    fn power_menu(self: &Rc<Self>) {
+        self.show_keys(false);
+        let choices = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let cancel = gtk::Button::builder()
+            .label("Cancel")
+            .halign(gtk::Align::Center)
+            .build();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
+        let nothing = text("Nothing has been installed. You can start again at any time.");
+        nothing.set_halign(gtk::Align::Center);
+        content.append(&nothing);
+        content.append(&choices);
+        content.append(&cancel);
+        let menu = adw::Dialog::builder()
+            .title("Power")
+            .child(&content)
+            .follows_content_size(true)
+            .presentation_mode(adw::DialogPresentationMode::Floating)
+            // There's no second question, so pressing Enter twice must not turn the device off.
+            .focus_widget(&cancel)
+            .build();
+        menu.add_css_class("power");
+        cancel.connect_clicked(glib::clone!(
+            #[weak]
+            menu,
+            move |_| {
+                menu.close();
+            }
+        ));
+        for (icon, label, command) in [
+            ("system-shutdown-symbolic", "Power off", "poweroff"),
+            ("system-reboot-symbolic", "Restart", "reboot"),
+            ("weather-clear-night-symbolic", "Sleep", "suspend"),
+        ] {
+            let face = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            face.set_valign(gtk::Align::Center);
+            face.append(&gtk::Image::builder().icon_name(icon).pixel_size(48).build());
+            face.append(&gtk::Label::new(Some(label)));
+            let button = gtk::Button::builder()
+                .child(&face)
+                .css_classes(["power-choice"])
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                menu,
+                move |_| {
+                    menu.close();
+                    systemctl(command);
+                }
+            ));
+            choices.append(&button);
+        }
+        menu.present(Some(&self.window));
+    }
+
     fn go(self: &Rc<Self>, page: Page) {
         self.show_keys(false);
         self.hold(false);
-        let old = self.page.replace(page);
+        self.page.set(page);
         let chosen = self.disk.borrow().is_some();
-        if page == Page::Power && old != Page::Power {
-            self.before_power.set(old);
-        }
         match page {
             Page::Confirm => self.fill_summary(),
             Page::Disk => self.look_for_disks(),
@@ -993,7 +1021,7 @@ impl Ui {
             Page::User => self.fields.full_name.clone().upcast(),
             Page::Confirm => self.back.clone().upcast(),
             Page::Done => self.restart.clone().upcast(),
-            Page::Power | Page::Failed => {
+            Page::Failed => {
                 let child = self.stack.visible_child();
                 child
                     .and_then(|c| first_button(&c))
@@ -1017,8 +1045,7 @@ impl Ui {
     fn refresh_bar(&self) {
         let page = self.page.get();
         let question = page.step(0).is_some();
-        self.back
-            .set_visible(question && page != Page::Welcome || page == Page::Power);
+        self.back.set_visible(question && page != Page::Welcome);
         self.next.set_visible(question && page != Page::Confirm);
         self.next.set_sensitive(match page {
             Page::Welcome => !self.blocked.get(),
@@ -1385,7 +1412,8 @@ impl Ui {
                 }
                 // Also after a button that opens another page.
                 ui.window.set_focus_visible(true);
-                if !ui.keys.reveals_child() {
+                // The power menu covers the keyboard too.
+                if ui.window.visible_dialog().is_some() || !ui.keys.reveals_child() {
                     ui.navigate(button);
                 } else if button == Button::B {
                     ui.show_keys(false);
@@ -1412,7 +1440,7 @@ impl Ui {
             Button::Down => DirectionType::Down,
             Button::Right => DirectionType::Right,
             Button::B => return self.escape(),
-            Button::Menu => return self.go_on(),
+            Button::Menu if self.window.visible_dialog().is_none() => return self.go_on(),
             Button::A => {
                 let Some(here) = GtkWindowExt::focus(&self.window) else {
                     return;
@@ -1705,6 +1733,21 @@ fn bar_button(label: &str) -> gtk::Button {
         .build()
 }
 
+/// Big, with a picture after the name, as in adamite-greeter.
+fn corner_button(icon: &str, label: &str) -> gtk::Button {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    content.append(&gtk::Label::new(Some(label)));
+    content.append(&gtk::Image::from_icon_name(icon));
+    let button = gtk::Button::builder()
+        .child(&content)
+        .css_classes(["corner"])
+        .valign(gtk::Align::Center)
+        .focus_on_click(false)
+        .build();
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    button
+}
+
 fn choice_button(label: &str) -> gtk::Button {
     gtk::Button::builder()
         .label(label)
@@ -1764,7 +1807,7 @@ mod tests {
         assert_eq!(Page::Welcome.step(1), Some(Page::Keyboard));
         assert_eq!(Page::User.step(1), Some(Page::Confirm));
         assert_eq!(Page::Confirm.step(1), None);
-        for page in [Page::Installing, Page::Done, Page::Failed, Page::Power] {
+        for page in [Page::Installing, Page::Done, Page::Failed] {
             assert_eq!(
                 (page.step(-1), page.step(0), page.step(1)),
                 (None, None, None)

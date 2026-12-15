@@ -84,7 +84,8 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 - **A physical keyboard alone is enough:** Tab, arrow keys, Enter and Escape.
 - **The touch keyboard** opens for text fields, reaches every printable ASCII character, and never covers the
   field being typed in.
-- **Power button:** restart or turn off, until the installation starts. During it, neither.
+- **Power button:** big, at the top right, as in adamite-greeter. It covers the window with Power off, Restart,
+  Sleep and Cancel, which has the focus. It's there until the installation starts. During it, it isn't.
 - **Look:** dark, with Adamite's turquoise, like adamite-greeter. Readable at every size in the range above.
 - **Names on every control,** so a screen reader could use them.
 

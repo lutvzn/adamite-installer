@@ -126,6 +126,32 @@ row .disk {
   opacity: 0;
 }
 
+/* Power, at the top right, and its choices, which cover the whole window. As in adamite-greeter. */
+button.corner {
+  min-height: 54px;
+  padding: 5px 14px;
+  border-radius: 16px;
+  font-size: 15pt;
+  font-weight: bold;
+  -gtk-icon-size: 24px;
+}
+
+dialog.power dimming {
+  background: var(--window-bg-color);
+}
+
+dialog.power sheet {
+  background: none;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+}
+
+button.power-choice {
+  min-width: 140px;
+  min-height: 140px;
+}
+
 .warning-box {
   padding: 10px 14px;
   border-radius: 12px;
