@@ -127,9 +127,11 @@ struct Fields {
     name: gtk::Entry,
     password: gtk::Entry,
     repeated: gtk::Entry,
+    hostname: gtk::Entry,
+    /// Shows the IDs. Without it, both are 1000.
+    own_ids: gtk::CheckButton,
     uid: gtk::Entry,
     gid: gtk::Entry,
-    hostname: gtk::Entry,
     /// What's wrong with them.
     message: gtk::Label,
     /// The last username that was made from the full name. Anything else was typed, and stays.
@@ -143,19 +145,26 @@ impl Fields {
             &self.name,
             &self.password,
             &self.repeated,
+            &self.hostname,
             &self.uid,
             &self.gid,
-            &self.hostname,
         ]
     }
 
     fn user(&self) -> User {
+        let id = |entry: &gtk::Entry| {
+            if self.own_ids.is_active() {
+                user::parse_id(&entry.text())
+            } else {
+                1000
+            }
+        };
         User {
             full_name: self.full_name.text().trim().to_owned(),
             name: self.name.text().into(),
             password: self.password.text().into(),
-            uid: user::parse_id(&self.uid.text()),
-            gid: user::parse_id(&self.gid.text()),
+            uid: id(&self.uid),
+            gid: id(&self.gid),
         }
     }
 
@@ -508,11 +517,12 @@ impl Ui {
             "Username",
             "Password",
             "Password again",
+            "Device name",
             "User ID",
             "Group ID",
-            "Device name",
         ];
-        for (i, (entry, label)) in f.all().into_iter().zip(labels).enumerate() {
+        let places = [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (0, 4), (1, 4)];
+        for ((entry, label), (column, row)) in f.all().into_iter().zip(labels).zip(places) {
             let caption = gtk::Label::builder()
                 .label(label)
                 .xalign(0.0)
@@ -521,7 +531,13 @@ impl Ui {
             let both = gtk::Box::new(gtk::Orientation::Vertical, 2);
             both.append(&caption);
             both.append(entry);
-            grid.attach(&both, i as i32 % 2, i as i32 / 2, 1, 1);
+            grid.attach(&both, column, row, 1, 1);
+            if row == 4 {
+                f.own_ids
+                    .bind_property("active", &both, "visible")
+                    .sync_create()
+                    .build();
+            }
         }
         let show = gtk::CheckButton::builder()
             .label("Show the password")
@@ -532,7 +548,8 @@ impl Ui {
                 .sync_create()
                 .build();
         }
-        grid.attach(&show, 1, 3, 1, 1);
+        grid.attach(&show, 1, 2, 1, 1);
+        grid.attach(&f.own_ids, 0, 3, 2, 1);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
         content.append(&f.message);
         content.append(&grid);
@@ -729,7 +746,11 @@ impl Ui {
             entry.connect_activate(glib::clone!(
                 #[strong]
                 ui,
-                move |_| match ui.fields.all().get(i + 1) {
+                // Past the IDs while they're hidden.
+                move |_| match ui.fields.all()[i + 1..]
+                    .iter()
+                    .find(|e| WidgetExt::is_visible(**e))
+                {
                     Some(next) => {
                         next.grab_focus();
                     }
@@ -888,6 +909,9 @@ impl Ui {
             message.set_visible(true);
             message.announce(problem, gtk::AccessibleAnnouncementPriority::High);
             entry.grab_focus();
+            // The message moved it down, maybe out of sight.
+            let entry = entry.clone();
+            glib::timeout_add_local_once(Duration::from_millis(60), move || show_middle(&entry));
             return;
         }
         if let Some(page) = self.page.get().step(1) {
@@ -950,7 +974,7 @@ impl Ui {
         }
         // A list can only scroll to its chosen row once it has a size.
         if let Ok(row) = focus.downcast::<gtk::ListBoxRow>() {
-            glib::timeout_add_local_once(Duration::from_millis(60), move || show_row(&row));
+            glib::timeout_add_local_once(Duration::from_millis(60), move || show_middle(&row));
         }
     }
 
@@ -1143,28 +1167,32 @@ impl Ui {
         } else {
             format!("{} ({})", user.full_name, user.name)
         };
-        for (i, (name, value)) in [
-            ("Disk", disk.as_ref().map(describe).unwrap_or_default()),
-            ("User", who),
+        let ids = f.own_ids.is_active().then(|| {
             (
                 "User and group ID",
                 format!("{} and {}", user.uid, user.gid),
-            ),
-            ("Device name", f.hostname.text().into()),
-            ("Keyboard", keyboard),
-            (
+            )
+        });
+        for (i, (name, value)) in [
+            Some(("Disk", disk.as_ref().map(describe).unwrap_or_default())),
+            Some(("User", who)),
+            ids,
+            Some(("Device name", f.hostname.text().into())),
+            Some(("Keyboard", keyboard)),
+            Some((
                 "Time zone",
                 self.zones
                     .item()
                     .map(|zone| zone.name.clone())
                     .unwrap_or_default(),
-            ),
-            (
+            )),
+            Some((
                 "Encryption",
                 "None. Anyone who has the disk can read your files.".into(),
-            ),
+            )),
         ]
         .into_iter()
+        .flatten()
         .enumerate()
         {
             let name = gtk::Label::builder()
@@ -1485,14 +1513,22 @@ fn page(explanation: &str, content: &impl IsA<gtk::Widget>) -> gtk::Widget {
     scroll.upcast()
 }
 
-/// Scrolls a list until the row is in the middle.
-fn show_row(row: &gtk::ListBoxRow) {
-    let list = row.parent();
-    let scroll = row
+/// Scrolls until the widget is in the middle.
+fn show_middle(widget: &impl IsA<gtk::Widget>) {
+    let scroll = widget
         .ancestor(gtk::ScrolledWindow::static_type())
         .and_downcast::<gtk::ScrolledWindow>();
-    if let (Some(list), Some(scroll)) = (list, scroll)
-        && let Some(place) = row.compute_bounds(&list)
+    // What scrolls, inside the viewport that GTK puts around it.
+    let content =
+        scroll
+            .as_ref()
+            .and_then(|s| s.child())
+            .and_then(|c| match c.downcast::<gtk::Viewport>() {
+                Ok(viewport) => viewport.child(),
+                Err(c) => Some(c),
+            });
+    if let (Some(content), Some(scroll)) = (content, scroll)
+        && let Some(place) = widget.compute_bounds(&content)
     {
         let at = scroll.vadjustment();
         let middle = f64::from(place.y() + place.height() / 2.0);
@@ -1616,9 +1652,10 @@ fn fields() -> Fields {
         name: entry(false),
         password: entry(true),
         repeated: entry(true),
+        hostname,
+        own_ids: gtk::CheckButton::with_label("Choose the user and group ID"),
         uid: id(),
         gid: id(),
-        hostname,
         message,
         suggested: RefCell::default(),
     }

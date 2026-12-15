@@ -66,8 +66,8 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 3. **Disk:** one card per disk, with its name, size, and whether it's internal, USB or an SD card. Says if
    it has Windows or other partitions on it. See "Choosing a disk safely".
 4. **User:** full name, username and password. The username is suggested from the full name. The password
-   is typed twice and can be shown. The user and group ID start as 1000 and can be changed to any number from
-   1000 to 60000, which is the range `/etc/login.defs` gives people. The image uses none of those (checked). The user can use `sudo` (group `wheel`), and root is locked.
+   is typed twice and can be shown. Both IDs are 1000, unless a box is ticked that shows them. Then they can
+   be any number from 1000 to 60000, which is the range `/etc/login.defs` gives people. The image uses none of those (checked). The user can use `sudo` (group `wheel`), and root is locked.
 5. **Confirm:** repeats every choice, names the disk, and says that everything on it will be erased.
    Starting means holding the button or A for 2 seconds, so a stray tap can't do it.
 6. **Progress:** the current step in plain words, with a moving bar. No percentage unless it's a real one.
