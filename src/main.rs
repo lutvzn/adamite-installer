@@ -2,6 +2,8 @@ use adamite_installer::ui;
 use gtk::{gdk, glib};
 
 fn main() {
+    // The window's app ID, which compositors match on. Without it, GTK calls it "GTK Application".
+    glib::set_prgname(Some("adamite-installer"));
     if let Err(e) = adw::init() {
         eprintln!("can't open a window: {e}");
         // The service starts Fedora's installer then.
