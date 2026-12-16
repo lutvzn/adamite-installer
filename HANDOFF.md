@@ -70,13 +70,20 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
    chooses it.
 4. **Disk:** one card per disk, with its name, size, and whether it's internal, USB or an SD card. Says if
    it has Windows or other partitions on it. See "Choosing a disk safely".
-5. **User:** full name, username and password. The username is suggested from the full name. The password
+5. **Where to install:** next to what's on the disk, or erase it all (`src/beside.rs`). Free space of 32 GB
+   or more is used as it is. Otherwise Windows' largest data partition can shrink, to one of a few sizes for
+   Adamite, while Windows keeps what `ntfsresize --info` says it uses plus 20 GB. BitLocker, a Windows that
+   didn't shut down fully, or no EFI partition each say why it can't. Next to Windows, `ntfsresize` and
+   `sfdisk` make room, Adamite gets a btrfs partition and `bootc install to-filesystem`, the EFI partition is
+   shared, and `/boot/grub2/custom.cfg` adds a Windows entry and shows GRUB's menu for 5 seconds. The old
+   partition table is in the log (`sfdisk --dump`).
+6. **User:** full name, username and password. The username is suggested from the full name. The password
    is typed twice and can be shown. Both IDs are 1000, unless a box is ticked that shows them. Then they can
    be any number from 1000 to 60000, which is the range `/etc/login.defs` gives people. The image uses none of those (checked). The user can use `sudo` (group `wheel`), and root is locked.
-6. **Confirm:** repeats every choice, names the disk, and says that everything on it will be erased.
+7. **Confirm:** repeats every choice, names the disk, and says that everything on it will be erased.
    Starting means holding the button or A for 2 seconds, so a stray tap can't do it.
-7. **Progress:** the current step in plain words, with a moving bar. No percentage unless it's a real one.
-8. **Done:** restart, and a reminder to take out the USB stick.
+8. **Progress:** the current step in plain words, with a moving bar. No percentage unless it's a real one.
+9. **Done:** restart, and a reminder to take out the USB stick.
 
 **On every screen:**
 

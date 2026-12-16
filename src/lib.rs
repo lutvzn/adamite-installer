@@ -1,5 +1,6 @@
 //! Adamite's installer. See HANDOFF.md.
 
+pub mod beside;
 pub mod disk;
 pub mod gamepad;
 pub mod install;

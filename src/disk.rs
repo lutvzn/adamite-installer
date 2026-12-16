@@ -18,13 +18,26 @@ pub enum Kind {
 pub struct Disk {
     /// The kernel's number for this disk. Every disk that is plugged in gets a new one, so unlike
     /// /dev/sda it never moves to another disk, and unlike a serial number it is never shared.
-    seq: u64,
+    pub(crate) seq: u64,
     pub size: u64,
     pub model: String,
     pub serial: String,
     pub kind: Kind,
     pub partitions: usize,
     pub windows: bool,
+    pub parts: Vec<Part>,
+}
+
+/// A partition, as far as installing next to it needs to know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub number: u32,
+    /// In bytes from the start of the disk.
+    pub start: u64,
+    pub size: u64,
+    pub fstype: String,
+    /// Such as "EFI System" or "Microsoft basic data".
+    pub kind: String,
 }
 
 impl Disk {
@@ -59,7 +72,7 @@ impl Disk {
 pub fn list() -> Result<Vec<Disk>, String> {
     let output = Command::new("lsblk")
         .args(["--json", "--bytes", "--tree", "--output"])
-        .arg("PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,DISK-SEQ,FSTYPE,PARTTYPENAME,MOUNTPOINTS")
+        .arg("PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,DISK-SEQ,FSTYPE,PARTTYPENAME,MOUNTPOINTS,PARTN,START")
         .output()
         .map_err(|e| format!("lsblk: {e}"))?;
     if !output.status.success() {
@@ -114,6 +127,19 @@ fn disk(device: &Value, is_sd_card: impl Fn(&str) -> bool) -> Option<Disk> {
         windows: children.iter().any(|part| {
             part["parttypename"] == "Microsoft reserved" || part["fstype"] == "BitLocker"
         }),
+        parts: children.iter().filter_map(part).collect(),
+    })
+}
+
+fn part(device: &Value) -> Option<Part> {
+    let text = |key: &str| device[key].as_str().unwrap_or_default().to_owned();
+    Some(Part {
+        number: u32::try_from(device["partn"].as_u64()?).ok()?,
+        // lsblk counts in sectors of 512 bytes, whatever the disk's own are.
+        start: device["start"].as_u64()?.checked_mul(512)?,
+        size: device["size"].as_u64()?,
+        fstype: text("fstype"),
+        kind: text("parttypename"),
     })
 }
 
@@ -208,6 +234,20 @@ mod tests {
         assert!(disks(&[with("children", windows)])[0].windows);
         let locked = json!([part("BitLocker", "Microsoft basic data", json!([]))]);
         assert!(disks(&[with("children", locked)])[0].windows);
+        let mut numbered = part("ntfs", "Microsoft basic data", json!([]));
+        numbered["partn"] = json!(3);
+        numbered["start"] = json!(2048);
+        numbered["size"] = json!(1_000_000);
+        assert_eq!(
+            disks(&[with("children", json!([numbered]))])[0].parts,
+            [Part {
+                number: 3,
+                start: 1_048_576,
+                size: 1_000_000,
+                fstype: "ntfs".into(),
+                kind: "Microsoft basic data".into()
+            }]
+        );
         let linux = json!([part("btrfs", "Linux filesystem", json!([]))]);
         let linux = &disks(&[with("children", linux)])[0];
         assert_eq!((linux.partitions, linux.windows), (1, false));

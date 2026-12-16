@@ -1,11 +1,12 @@
 //! Installs without a window, to test in a VM. ERASES THE DISK WITHOUT ASKING. Not on the ISO.
 //!   install                                              lists the disks
 //!   install SERIAL USERNAME FULL_NAME LAYOUT TIME_ZONE   installs, and reads the password from its input.
-//!   It installs from the USB stick where it can, and downloads otherwise.
+//!   It installs from the USB stick where it can, and downloads otherwise. BESIDE=1 installs next to
+//!   what's on the disk, in the most room there is.
 
 use adamite_installer::{
-    disk,
-    install::{Choices, Source, can_install_offline, install},
+    beside, disk,
+    install::{Choices, How, Source, can_install_offline, install},
     user::User,
 };
 use std::{env, io, process::exit};
@@ -32,13 +33,21 @@ fn main() {
         gid: 1000,
     };
     let choices = Choices {
-        disk,
+        disk: disk.clone(),
         user,
         layout: layout.clone(),
         variant: String::new(),
         time_zone: time_zone.clone(),
         hostname: "adamite".into(),
         // The test VM has no network.
+        how: match env::var_os("BESIDE") {
+            Some(_) => {
+                let ways = beside::ways(&disk, |n| beside::ntfs_min(&disk.partition(n)))
+                    .unwrap_or_else(|why| panic!("{why}"));
+                How::Beside(ways.last().expect("a way").clone())
+            }
+            None => How::Erase,
+        },
         source: if can_install_offline() {
             Source::ThisStick
         } else {

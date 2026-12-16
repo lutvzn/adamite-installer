@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{DirectionType, gdk, gio, glib, pango};
 
+use crate::beside::{self, Beside};
 use crate::disk::{self, Disk, Kind};
 use crate::gamepad::{self, Button};
-use crate::install::{self, Choices, Failure, Step};
+use crate::install::{self, Choices, Failure, How, Step};
 use crate::keyboard::{self, GAMEPAD, Press};
 use crate::lists::{self, Group, Item};
 use crate::machine;
@@ -29,6 +30,7 @@ enum Page {
     Keyboard,
     TimeZone,
     Disk,
+    Space,
     User,
     Confirm,
     Installing,
@@ -38,12 +40,13 @@ enum Page {
 
 impl Page {
     /// The questions, in their order.
-    const QUESTIONS: [Self; 7] = [
+    const QUESTIONS: [Self; 8] = [
         Self::Welcome,
         Self::Network,
         Self::Keyboard,
         Self::TimeZone,
         Self::Disk,
+        Self::Space,
         Self::User,
         Self::Confirm,
     ];
@@ -55,6 +58,7 @@ impl Page {
             Self::Keyboard => "Physical keyboard",
             Self::TimeZone => "Time zone",
             Self::Disk => "Disk",
+            Self::Space => "Where to install",
             Self::User => "Your user",
             Self::Confirm => "Ready to install",
             Self::Installing => "Installing Adamite",
@@ -229,6 +233,12 @@ struct Ui {
     no_disks: gtk::Label,
     disks: RefCell<Vec<Disk>>,
     disk: RefCell<Option<Disk>>,
+    /// The ways to install on the chosen disk, one for each row.
+    space_list: gtk::ListBox,
+    space_note: gtk::Label,
+    hows: RefCell<Vec<How>>,
+    how: RefCell<Option<How>>,
+    start_label: gtk::Label,
     /// Something is wrong that only another PC or USB stick fixes.
     blocked: Cell<bool>,
     refuses_adamite: Cell<bool>,
@@ -355,6 +365,11 @@ pub fn open() {
         ),
         disks: RefCell::default(),
         disk: RefCell::default(),
+        space_list: list("Where to install"),
+        space_note: text(""),
+        hows: RefCell::default(),
+        how: RefCell::default(),
+        start_label: gtk::Label::new(None),
         blocked: Cell::new(true),
         refuses_adamite: Cell::default(),
         fields: fields(),
@@ -443,6 +458,18 @@ impl Ui {
             ),
         );
 
+        let space = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        self.space_note.add_css_class("dim-label");
+        space.append(&self.space_note);
+        space.append(&scrolled(&self.space_list));
+        add(
+            Page::Space,
+            &page(
+                "Install Adamite next to what's on the disk, or erase it all.",
+                &space,
+            ),
+        );
+
         add(Page::User, &self.user_page());
         add(Page::Confirm, &self.confirm_page());
 
@@ -467,7 +494,8 @@ impl Ui {
             .vexpand(true)
             .build();
         done.append(&text(
-            "Press Restart, and take out the USB stick as soon as the screen turns black.",
+            "Press Restart, and take out the USB stick as soon as the screen turns black. Next to Windows, \
+             choose Windows or Adamite in the menu that shows when the device starts.",
         ));
         self.restart.connect_clicked(|_| systemctl("reboot"));
         done.append(&self.restart);
@@ -673,9 +701,8 @@ impl Ui {
     }
 
     fn confirm_page(&self) -> gtk::Widget {
-        let label = gtk::Label::new(Some("Hold to erase the disk and install"));
         let face = gtk::Overlay::builder().child(&self.filling).build();
-        face.add_overlay(&label);
+        face.add_overlay(&self.start_label);
         self.start.set_child(Some(&face));
         self.start.update_property(&[
             gtk::accessible::Property::Label("Erase the disk and install"),
@@ -702,10 +729,12 @@ impl Ui {
                 // What's on the disk changed, but it has to be the same disk.
                 let disk = ui.disk.borrow().as_ref().and_then(Disk::refreshed);
                 ui.disk.replace(disk);
-                ui.go(if ui.disk.borrow().is_some() {
-                    Page::Confirm
-                } else {
-                    Page::Disk
+                let beside = matches!(*ui.how.borrow(), Some(How::Beside(_)));
+                ui.go(match ui.disk.borrow().is_some() {
+                    // The partitions changed, so the ways to fit Adamite in may have too.
+                    true if beside => Page::Space,
+                    true => Page::Confirm,
+                    false => Page::Disk,
                 });
             }
         ));
@@ -809,6 +838,22 @@ impl Ui {
             }
         ));
         self.disk_list.connect_row_activated(glib::clone!(
+            #[strong]
+            ui,
+            move |_, _| {
+                ui.next.grab_focus();
+            }
+        ));
+        self.space_list.connect_row_selected(glib::clone!(
+            #[strong]
+            ui,
+            move |list, _| {
+                let how = selected(list).and_then(|i| ui.hows.borrow().get(i).cloned());
+                ui.how.replace(how);
+                ui.refresh_bar();
+            }
+        ));
+        self.space_list.connect_row_activated(glib::clone!(
             #[strong]
             ui,
             move |_, _| {
@@ -1132,13 +1177,15 @@ impl Ui {
         match page {
             Page::Confirm => {
                 // Without the internet, downloading can't work.
-                if !self.is_online.get() && self.offline.is_visible() {
+                // Not `is_visible`, which is false until the page shows.
+                if !self.is_online.get() && self.offline.get_visible() {
                     self.offline.set_active(true);
                 }
                 self.fill_summary();
             }
             Page::Disk => self.look_for_disks(),
             Page::Network => self.look_for_networks(),
+            Page::Space => self.look_for_room(),
             _ => {}
         }
         // Otherwise GTK moves the focus to the first row of the next page's list, and selects it.
@@ -1160,6 +1207,7 @@ impl Ui {
             Page::TimeZone => Some(&self.zones.first),
             Page::Disk => Some(&self.disk_list),
             Page::Network => Some(&self.wifi_list),
+            Page::Space => Some(&self.space_list),
             _ => None,
         };
         let row = lists.and_then(|list| list.selected_row().or_else(|| list.row_at_index(0)));
@@ -1199,6 +1247,7 @@ impl Ui {
             Page::Keyboard => self.layouts.item().is_some(),
             Page::TimeZone => self.zones.item().is_some(),
             Page::Disk => self.disk.borrow().is_some(),
+            Page::Space => self.how.borrow().is_some(),
             _ => true,
         });
         self.keyboard
@@ -1403,6 +1452,71 @@ impl Ui {
         ));
     }
 
+    /// The ways to install on the chosen disk. Looking at Windows can take a few seconds.
+    fn look_for_room(self: &Rc<Self>) {
+        let Some(disk) = self.disk.borrow().clone() else {
+            return;
+        };
+        self.space_list.remove_all();
+        self.hows.replace(Vec::new());
+        self.space_note.set_label("Looking at what's on the disk…");
+        self.space_note.set_visible(true);
+        let ui = self;
+        glib::spawn_future_local(glib::clone!(
+            #[strong]
+            ui,
+            async move {
+                let looked = disk.clone();
+                let found = wait(move || {
+                    if looked.parts.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    beside::ways(&looked, |n| beside::ntfs_min(&looked.partition(n)))
+                })
+                .await;
+                // Someone went back and chose another disk meanwhile.
+                if ui.disk.borrow().as_ref() != Some(&disk) {
+                    return;
+                }
+                let mut hows: Vec<How> = match &found {
+                    Ok(ways) => ways.iter().cloned().map(How::Beside).collect(),
+                    Err(_) => Vec::new(),
+                };
+                hows.push(How::Erase);
+                match &found {
+                    Err(why) => ui
+                        .space_note
+                        .set_label(&format!("Adamite can't go next to what's there. {why}")),
+                    Ok(_) => ui.space_note.set_visible(false),
+                }
+                for how in &hows {
+                    ui.space_list.append(&how_row(&disk, how));
+                }
+                let chosen = ui.how.borrow().clone();
+                let row = hows.iter().position(|h| Some(h) == chosen.as_ref());
+                ui.hows.replace(hows);
+                match row {
+                    Some(i) => ui
+                        .space_list
+                        .select_row(ui.space_list.row_at_index(i as i32).as_ref()),
+                    None => {
+                        ui.space_list.unselect_all();
+                        ui.how.replace(None);
+                    }
+                }
+                ui.refresh_bar();
+                if ui.page.get() == Page::Space
+                    && let Some(row) = ui
+                        .space_list
+                        .selected_row()
+                        .or_else(|| ui.space_list.row_at_index(0))
+                {
+                    row.grab_focus();
+                }
+            }
+        ));
+    }
+
     fn look_for_disks(self: &Rc<Self>) {
         let ui = self;
         glib::spawn_future_local(glib::clone!(
@@ -1535,6 +1649,16 @@ impl Ui {
         });
         for (i, (name, value)) in [
             Some(("Disk", disk.as_ref().map(describe).unwrap_or_default())),
+            Some((
+                "How",
+                match &*self.how.borrow() {
+                    Some(How::Beside(way)) => {
+                        let (title, about) = beside_words(disk.as_ref(), way);
+                        format!("{title}. {about}")
+                    }
+                    _ => "Erase the whole disk".into(),
+                },
+            )),
             Some(("User", who)),
             ids,
             Some(("Device name", f.hostname.text().into())),
@@ -1575,12 +1699,30 @@ impl Ui {
             value.set_hexpand(true);
             self.summary.attach(&value, 1, i as i32, 1, 1);
         }
-        let erased = match disk.as_ref() {
-            Some(disk) if disk.windows => {
+        let how = self.how.borrow().clone();
+        let erased = match (&how, disk.as_ref()) {
+            (
+                Some(How::Beside(Beside {
+                    shrink: Some(_), ..
+                })),
+                _,
+            ) => {
+                "Windows will be made smaller. Back up your files first: if the power goes off meanwhile, \
+                 they can be lost. Windows checks its disk once when it starts next, which is normal."
+            }
+            (Some(How::Beside(_)), _) => "Nothing else on this disk changes.",
+            (_, Some(disk)) if disk.windows => {
                 "Windows and everything else on this disk will be erased. There's no way back."
             }
             _ => "Everything on this disk will be erased. There's no way back.",
         };
+        self.start_label.set_label(match &how {
+            Some(How::Beside(Beside {
+                shrink: Some(_), ..
+            })) => "Hold to make Windows smaller and install",
+            Some(How::Beside(_)) => "Hold to install",
+            _ => "Hold to erase the disk and install",
+        });
         let mut warnings = vec![erased];
         if self.refuses_adamite.get() {
             warnings.push(SECURE_BOOT);
@@ -1592,13 +1734,24 @@ impl Ui {
     }
 
     fn install(self: &Rc<Self>) {
-        let (Some(disk), Some(layout), Some(variant), Some(zone)) = (
+        let (Some(disk), Some(layout), Some(variant), Some(zone), Some(how)) = (
             self.disk.borrow().clone(),
             self.layouts.group(),
             self.layouts.item(),
             self.zones.item(),
+            self.how.borrow().clone(),
         ) else {
             return;
+        };
+        let copying = match &how {
+            How::Erase => "Erasing the disk and copying Adamite",
+            How::Beside(_) => "Copying Adamite",
+        };
+        let making_room = match &how {
+            How::Beside(Beside {
+                shrink: Some(_), ..
+            }) => "Making Windows smaller",
+            _ => "Making room for Adamite",
         };
         let choices = Choices {
             disk,
@@ -1612,6 +1765,7 @@ impl Ui {
             } else {
                 install::Source::Download
             },
+            how,
         };
         self.go(Page::Installing);
         let step = Arc::new(AtomicUsize::new(0));
@@ -1627,7 +1781,8 @@ impl Ui {
                     ui.moving.pulse();
                     let words = [
                         "Checking the disk",
-                        "Erasing the disk and copying Adamite",
+                        making_room,
+                        copying,
                         "Setting up your user",
                         "Finishing",
                     ];
@@ -1662,7 +1817,10 @@ impl Ui {
 
     fn show_failure(self: &Rc<Self>, failure: &Failure) {
         let disk = if failure.disk_changed {
-            "The disk has already been erased."
+            match &*self.how.borrow() {
+                Some(How::Beside(_)) => "The disk has already been changed.",
+                _ => "The disk has already been erased.",
+            }
         } else {
             "Nothing on the disk was changed."
         };
@@ -1996,6 +2154,59 @@ fn disk_row(disk: &Disk) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&both).build()
 }
 
+/// A way to install, in a heading and a line, and for the summary.
+fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
+    let adamite = size(way.size);
+    match way.shrink {
+        Some((number, keeps)) => {
+            let was = disk
+                .and_then(|d| d.parts.iter().find(|p| p.number == number))
+                .map_or(String::new(), |p| format!(" from {}", size(p.size)));
+            (
+                format!("Next to Windows, with {adamite} for Adamite"),
+                format!("Windows shrinks{was} to {}.", size(keeps)),
+            )
+        }
+        None => (
+            format!("In the free space, with {adamite} for Adamite"),
+            "Nothing else on the disk changes.".into(),
+        ),
+    }
+}
+
+fn how_row(disk: &Disk, how: &How) -> gtk::ListBoxRow {
+    let (title, about) = match how {
+        How::Beside(way) => beside_words(Some(disk), way),
+        How::Erase => (
+            "Erase the whole disk".into(),
+            if disk.windows {
+                format!(
+                    "Adamite gets all {}. Windows and everything else on it is lost.",
+                    size(disk.size)
+                )
+            } else {
+                format!(
+                    "Adamite gets all {}. Everything on it is lost.",
+                    size(disk.size)
+                )
+            },
+        ),
+    };
+    let name = text(&title);
+    name.add_css_class("heading");
+    let about = text(&about);
+    about.add_css_class("dim-label");
+    let both = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk::Align::Center)
+        .css_classes(["disk"])
+        .build();
+    both.append(&name);
+    both.append(&about);
+    gtk::ListBoxRow::builder().child(&both).build()
+}
+
 fn wifi_row(wifi: &Wifi, connected: bool) -> gtk::ListBoxRow {
     let bars = match wifi.signal {
         75.. => "excellent",
@@ -2180,6 +2391,8 @@ mod tests {
         assert_eq!(Page::Welcome.step(-1), None);
         assert_eq!(Page::Welcome.step(1), Some(Page::Network));
         assert_eq!(Page::Network.step(1), Some(Page::Keyboard));
+        assert_eq!(Page::Disk.step(1), Some(Page::Space));
+        assert_eq!(Page::Space.step(1), Some(Page::User));
         assert_eq!(Page::User.step(1), Some(Page::Confirm));
         assert_eq!(Page::Confirm.step(1), None);
         for page in [Page::Installing, Page::Done, Page::Failed] {

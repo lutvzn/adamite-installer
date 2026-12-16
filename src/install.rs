@@ -1,6 +1,10 @@
 //! Erases the disk and installs Adamite on it. Runs as root, on the ISO.
 
-use crate::{disk::Disk, user::User};
+use crate::{
+    beside::{self, Beside, MIB},
+    disk::Disk,
+    user::User,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -28,6 +32,15 @@ pub struct Choices {
     /// The name of the device.
     pub hostname: String,
     pub source: Source,
+    pub how: How,
+}
+
+/// What happens to the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum How {
+    Erase,
+    /// Next to what's there, mostly Windows.
+    Beside(Beside),
 }
 
 /// Where the installed Adamite comes from.
@@ -42,6 +55,8 @@ pub enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Checking,
+    /// Only next to Windows.
+    MakingRoom,
     Copying,
     SettingUp,
     Finishing,
@@ -71,6 +86,11 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
             reason: match reached {
                 // Nothing has run yet, so this is already in plain words.
                 Step::Checking => details,
+                // ntfsresize is safe to stop, but the partition table may already have changed.
+                Step::MakingRoom => format!(
+                    "Windows couldn't be made smaller. Windows should still start, but check that it does \
+                     before trying again. ({details})"
+                ),
                 Step::Copying => match choices.source {
                     Source::Download => "Downloading Adamite to the disk didn't work. Check the internet \
                                          connection, and that the disk is still plugged in."
@@ -119,20 +139,54 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         );
     }
 
-    on_step(Step::Copying);
-    let source = match choices.source {
-        Source::Download => DOWNLOAD,
-        Source::ThisStick => {
-            command(PACK, &[], None)?;
-            PACKED
+    if let How::Beside(way) = &choices.how
+        && let Some((number, size)) = way.shrink
+    {
+        // Before anything is written, so that a Windows that didn't shut down fully changes nothing.
+        let part = choices.disk.partition(number);
+        let size = size.to_string();
+        let said = output(
+            "ntfsresize",
+            &["--no-progress-bar", "--no-action", "--size", &size, &part],
+        )?;
+        if !said.0 {
+            return Err(beside::why_not(&said.1));
         }
+    }
+    let source = || -> Result<&str, String> {
+        Ok(match choices.source {
+            Source::Download => DOWNLOAD,
+            Source::ThisStick => {
+                command(PACK, &[], None)?;
+                PACKED
+            }
+        })
     };
-    command("bootc", &bootc_args(&choices.disk.path(), source), None)?;
-
-    on_step(Step::SettingUp);
-    // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
     fs::create_dir_all(TARGET).map_err(|e| format!("{TARGET}: {e}"))?;
-    command("mount", &[&choices.disk.partition(3), TARGET], None)?;
+    match &choices.how {
+        How::Erase => {
+            on_step(Step::Copying);
+            command("bootc", &bootc_args(&choices.disk.path(), source()?), None)?;
+            on_step(Step::SettingUp);
+            // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
+            command("mount", &[&choices.disk.partition(3), TARGET], None)?;
+        }
+        How::Beside(way) => {
+            on_step(Step::MakingRoom);
+            let part = make_room(&choices.disk, way)?;
+            on_step(Step::Copying);
+            command("mount", &[&part, TARGET], None)?;
+            let efi = format!("{TARGET}/boot/efi");
+            fs::create_dir_all(&efi).map_err(|e| format!("{efi}: {e}"))?;
+            command("mount", &[&choices.disk.partition(way.esp), &efi], None)?;
+            command("bootc", &beside_args(source()?), None)?;
+            on_step(Step::SettingUp);
+            write(
+                Path::new(&format!("{TARGET}/boot/grub2/custom.cfg")),
+                WINDOWS_ENTRY,
+            )?;
+        }
+    }
     let root = deployment(Path::new(TARGET))?;
     // /var is shared between all versions of the system, so it isn't part of this one.
     let var = format!("{TARGET}/ostree/deploy/default/var");
@@ -166,6 +220,75 @@ impl Drop for Awake {
         drop(self.0.stdin.take());
         let _ = self.0.wait();
     }
+}
+
+/// Shrinks Windows if it has to, and makes Adamite's partition. Returns that partition.
+fn make_room(disk: &Disk, way: &Beside) -> Result<String, String> {
+    // In the log, so the old partition table can be put back by hand.
+    command("sfdisk", &["--dump", &disk.path()], None)?;
+    if let Some((number, size)) = way.shrink {
+        let part = disk.partition(number);
+        let bytes = size.to_string();
+        command(
+            "ntfsresize",
+            &["--no-progress-bar", "--size", &bytes, &part],
+            Some("y\n"),
+        )?;
+        // The same start, a smaller size.
+        let line = format!(", {}MiB\n", size / MIB);
+        command(
+            "sfdisk",
+            &["--no-reread", "-N", &number.to_string(), &disk.path()],
+            Some(&line),
+        )?;
+    }
+    let line = format!(
+        "start={}MiB, size={}MiB, type={LINUX}\n",
+        way.start / MIB,
+        way.size / MIB
+    );
+    command("sfdisk", &["--append", &disk.path()], Some(&line))?;
+    command("udevadm", &["settle"], None)?;
+    let number = disk
+        .refreshed()
+        .and_then(|d| d.parts.into_iter().find(|p| p.start == way.start))
+        .ok_or("Adamite's new partition isn't there.")?
+        .number;
+    let part = disk.partition(number);
+    command(
+        "mkfs.btrfs",
+        &["--force", "--label", "adamite", &part],
+        None,
+    )?;
+    Ok(part)
+}
+
+const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+
+/// In GRUB's menu, which shows for 5 seconds instead of staying hidden.
+const WINDOWS_ENTRY: &str = "set timeout_style=menu
+set timeout=5
+menuentry 'Windows' {
+  insmod part_gpt
+  insmod fat
+  insmod chain
+  search --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi
+  chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+}
+";
+
+fn beside_args(source: &str) -> [&str; 9] {
+    [
+        "install",
+        "to-filesystem",
+        "--skip-finalize",
+        "--source-imgref",
+        source,
+        "--target-imgref",
+        UPDATES,
+        "--skip-fetch-check",
+        TARGET,
+    ]
 }
 
 /// Whether installing from the USB stick, without the internet, is possible here.
@@ -223,8 +346,16 @@ fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
     symlink(format!("../{zone}"), etc.join("localtime"))
         .map_err(|e| format!("/etc/localtime: {e}"))?;
 
+    // Everything written here gets the wrong SELinux label, and the new system would refuse to read it.
+    // The ISO's own setfiles doesn't know all labels of the image, so use the image's.
+    let relabel = |paths: &[&str]| {
+        let file_contexts = "/etc/selinux/targeted/contexts/files/file_contexts";
+        chroot(&[&["setfiles", file_contexts], paths].concat(), None)
+    };
     let user = &choices.user;
     fs::create_dir_all(root.join("var/home")).map_err(|e| format!("/var/home: {e}"))?;
+    // Where SELinux is enforcing, useradd may only make the home in a folder labeled for homes.
+    relabel(&["/var/home"])?;
     // useradd would make the group itself, but only with the same ID as the user.
     chroot(
         &["groupadd", "--gid", &user.gid.to_string(), "--", &user.name],
@@ -247,12 +378,6 @@ fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
         ],
         None,
     )?;
-    // Everything written here gets the wrong SELinux label, and the new system would refuse to read it.
-    // The ISO's own setfiles doesn't know all labels of the image, so use the image's.
-    let relabel = |paths: &[&str]| {
-        let file_contexts = "/etc/selinux/targeted/contexts/files/file_contexts";
-        chroot(&[&["setfiles", file_contexts], paths].concat(), None)
-    };
     // useradd left /etc/shadow labeled like /etc. Where SELinux is enforcing, as in the live system,
     // chpasswd may only replace it once it has its own label again.
     relabel(&["/etc"])?;
@@ -346,6 +471,24 @@ fn log(line: &str) {
     if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(LOG) {
         let _ = writeln!(file, "{line}");
     }
+}
+
+/// Runs a program, and returns whether it worked and what it said. Both go to the log too.
+fn output(program: &str, args: &[&str]) -> Result<(bool, String), String> {
+    log(&format!("\n> {program} {}", args.join(" ")));
+    let out = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    log(&said);
+    Ok((out.status.success(), said))
 }
 
 /// Runs a program and adds what it prints to the log. What goes to its input is never logged.

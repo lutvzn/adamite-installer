@@ -1,11 +1,12 @@
 #!/bin/sh
 # Stands in for the programs that change a disk, in try.sh's container. Called by the name of one of them.
-# PRETEND=fail makes the installation fail, PRETEND=none leaves no disk, PRETEND=key has Secure Boot on.
+# PRETEND=fail makes the installation fail, PRETEND=none leaves no disk, PRETEND=key has Secure Boot on,
+# PRETEND=hibernated has a Windows that didn't shut down fully.
 set -e
 system=/run/adamite-target/ostree/deploy/default
 case ${0##*/} in
 setup)
-    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online nmcli; do
+    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online nmcli ntfsresize sfdisk mkfs.btrfs udevadm; do
         ln -sf /w/pretend.sh "/usr/local/bin/$name"
     done
     # So that installing from the USB stick is offered too.
@@ -17,10 +18,17 @@ lsblk)
         printf '{"path":"/dev/%s","type":"disk","size":%s,"model":"%s","serial":"%s","tran":"%s","ro":false,' "$1" "$2" "$3" "$4" "$5"
         printf '"disk-seq":%s,"fstype":null,"parttypename":null,"mountpoints":[],"children":[%s]}' "$6" "$7"
     }
-    part='{"path":"/dev/x","type":"part","fstype":"ntfs","parttypename":"Microsoft reserved","mountpoints":[]}'
+    # Windows 11 as it comes on a 512 GB disk. Sizes in bytes, starts in sectors of 512 bytes.
+    p() { printf '{"path":"/dev/x","type":"part","partn":%s,"start":%s,"size":%s,"fstype":"%s","parttypename":"%s","mountpoints":[]}' "$@"; }
+    part="$(p 1 2048 104857600 vfat 'EFI System'),$(p 2 206848 16777216 '' 'Microsoft reserved')"
+    part="$part,$(p 3 239616 510909988864 ntfs 'Microsoft basic data')"
+    part="$part,$(p 4 998115328 1073741824 ntfs 'Windows recovery environment')"
+    if [ -e /run/pretend-beside ]; then
+        part="$part,$(p 5 $(( $(cat /run/pretend-beside) * 2048 )) 1 btrfs 'Linux filesystem')"
+    fi
     printf '{"blockdevices":['
     if [ "$PRETEND" != none ]; then
-        disk nvme0n1 512110190592 'SAMSUNG MZVL8512HELU-00BTW' S7B2NX0W512345 nvme 1 "$part,$part"
+        disk nvme0n1 512110190592 'SAMSUNG MZVL8512HELU-00BTW' S7B2NX0W512345 nvme 1 "$part"
         printf ,
         disk sda 1000204886016 'SanDisk Extreme Pro <b>1TB</b>' 32343130AB usb 2 ''
     else
@@ -38,9 +46,10 @@ bootc)
     echo 'Installation complete!'
     ;;
 mount)
-    if [ "$1" != --bind ]; then
+    # Only Adamite's partition, not the EFI one mounted in it.
+    if [ "$1" != --bind ] && [ "$2" = /run/adamite-target ]; then
         rm -rf /run/adamite-target
-        mkdir -p "$system/deploy/abc.0/etc" "$system/deploy/abc.0/var" "$system/var"
+        mkdir -p "$system/deploy/abc.0/etc" "$system/deploy/abc.0/var" "$system/var" /run/adamite-target/boot/grub2
         ln -s /usr "$system/deploy/abc.0/usr"
     fi
     ;;
@@ -51,6 +60,15 @@ mokutil)
     ;;
 systemctl) echo "pretending to $*" >&2 ;;
 systemd-inhibit) exec cat ;;
+ntfsresize)
+    [ "$PRETEND" != hibernated ] || { echo 'Windows is hibernated, refused to mount.'; exit 1; }
+    echo 'You might resize at 150000000000 bytes or 150000 MB (freeing 360000 MB).'
+    ;;
+sfdisk)
+    # Remembers where Adamite's partition starts, so lsblk shows it.
+    case $* in *--append*) sed -n 's/^start=\([0-9]*\)MiB.*/\1/p' >/run/pretend-beside ;; *) cat >/dev/null ;; esac
+    ;;
+mkfs.btrfs | udevadm) ;;
 nmcli)
     # PRETEND_WIFI=wrong refuses every password.
     case $* in
