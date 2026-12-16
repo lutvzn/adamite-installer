@@ -35,6 +35,8 @@ enum Page {
     Space,
     /// Partitioning by hand, after Space. Not counted as a question of its own.
     Partitions,
+    /// How much room Adamite gets next to Windows, after Space. Not counted either.
+    Size,
     User,
     Confirm,
     Installing,
@@ -64,6 +66,7 @@ impl Page {
             Self::Disk => "Disk",
             Self::Space => "Where to install",
             Self::Partitions => "Partitions",
+            Self::Size => "Room for Adamite",
             Self::User => "Your user",
             Self::Confirm => "Ready to install",
             Self::Installing => "Installing Adamite",
@@ -348,6 +351,12 @@ struct Ui {
     hows: RefCell<Vec<How>>,
     how: RefCell<Option<How>>,
     parts: Parts,
+    /// The way next to Windows with the most room, which the slider makes smaller.
+    room: RefCell<Option<Beside>>,
+    room_scale: gtk::Scale,
+    room_bar: gtk::DrawingArea,
+    room_left: gtk::Label,
+    room_right: gtk::Label,
     start_label: gtk::Label,
     /// Something is wrong that only another PC or USB stick fixes.
     blocked: Cell<bool>,
@@ -480,6 +489,18 @@ pub fn open() {
         hows: RefCell::default(),
         how: RefCell::default(),
         parts: parts(),
+        room: RefCell::default(),
+        room_scale: gtk::Scale::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .draw_value(false)
+            .build(),
+        room_bar: gtk::DrawingArea::builder()
+            .content_height(44)
+            .overflow(gtk::Overflow::Hidden)
+            .css_classes(["part-bar"])
+            .build(),
+        room_left: text(""),
+        room_right: text(""),
         start_label: gtk::Label::new(None),
         blocked: Cell::new(true),
         refuses_adamite: Cell::default(),
@@ -582,6 +603,7 @@ impl Ui {
         );
 
         add(Page::Partitions, &self.parts_page());
+        add(Page::Size, &self.size_page());
         add(Page::User, &self.user_page());
         add(Page::Confirm, &self.confirm_page());
 
@@ -968,6 +990,12 @@ impl Ui {
                 {
                     *layout = made.clone();
                 }
+                if let Some(How::Beside(max)) = &how
+                    && ui.room.borrow().as_ref() != Some(max)
+                {
+                    ui.room.replace(Some(max.clone()));
+                    ui.reset_room();
+                }
                 ui.how.replace(how);
                 ui.refresh_bar();
             }
@@ -1208,8 +1236,9 @@ impl Ui {
 
     fn go_back(self: &Rc<Self>) {
         let page = match self.page.get() {
-            Page::Partitions => Some(Page::Space),
+            Page::Partitions | Page::Size => Some(Page::Space),
             Page::User if self.is_manual() => Some(Page::Partitions),
+            Page::User if self.is_beside() => Some(Page::Size),
             page => page.step(-1),
         };
         if let Some(page) = page {
@@ -1219,6 +1248,10 @@ impl Ui {
 
     fn is_manual(&self) -> bool {
         matches!(*self.how.borrow(), Some(How::Manual(_)))
+    }
+
+    fn is_beside(&self) -> bool {
+        matches!(*self.how.borrow(), Some(How::Beside(_)))
     }
 
     fn go_on(self: &Rc<Self>) {
@@ -1240,6 +1273,12 @@ impl Ui {
         }
         let page = match self.page.get() {
             Page::Space if self.is_manual() => Some(Page::Partitions),
+            Page::Space if self.is_beside() => Some(Page::Size),
+            Page::Size => {
+                let way = self.sized();
+                self.how.replace(way.map(How::Beside));
+                Some(Page::User)
+            }
             Page::Partitions => {
                 let layout = self.parts.layout.borrow().clone();
                 self.how.replace(layout.map(How::Manual));
@@ -1327,6 +1366,7 @@ impl Ui {
             Page::Network => self.look_for_networks(),
             Page::Space => self.look_for_room(),
             Page::Partitions => self.open_parts(),
+            Page::Size => self.refresh_room(),
             _ => {}
         }
         // Otherwise GTK moves the focus to the first row of the next page's list, and selects it.
@@ -1334,7 +1374,7 @@ impl Ui {
         self.stack.set_visible_child_name(&page.name());
         self.title.set_label(page.title());
         // Partitioning by hand is part of choosing where to install.
-        let counted = if page == Page::Partitions {
+        let counted = if matches!(page, Page::Partitions | Page::Size) {
             Page::Space
         } else {
             page
@@ -1362,6 +1402,7 @@ impl Ui {
         let focus: gtk::Widget = match page {
             _ if row.is_some() => row.unwrap().upcast(),
             Page::User => self.fields.full_name.clone().upcast(),
+            Page::Size => self.room_scale.clone().upcast(),
             Page::Confirm => self.back.clone().upcast(),
             Page::Done => self.restart.clone().upcast(),
             Page::Failed => {
@@ -1387,7 +1428,7 @@ impl Ui {
     /// Shows only the buttons that work on this page.
     fn refresh_bar(&self) {
         let page = self.page.get();
-        let question = page.step(0).is_some() || page == Page::Partitions;
+        let question = page.step(0).is_some() || matches!(page, Page::Partitions | Page::Size);
         self.back.set_visible(question && page != Page::Welcome);
         self.next.set_visible(question && page != Page::Confirm);
         self.next.set_sensitive(match page {
@@ -1626,9 +1667,9 @@ impl Ui {
                 let looked = disk.clone();
                 let found = wait(move || {
                     if looked.parts.is_empty() {
-                        return Ok(Vec::new());
+                        return Ok(None);
                     }
-                    beside::ways(&looked, |n| beside::ntfs_min(&looked.partition(n)))
+                    beside::room(&looked, |n| beside::ntfs_min(&looked.partition(n))).map(Some)
                 })
                 .await;
                 // Someone went back and chose another disk meanwhile.
@@ -1636,8 +1677,8 @@ impl Ui {
                     return;
                 }
                 let mut hows: Vec<How> = match &found {
-                    Ok(ways) => ways.iter().cloned().map(How::Beside).collect(),
-                    Err(_) => Vec::new(),
+                    Ok(Some(max)) => vec![How::Beside(max.clone())],
+                    _ => Vec::new(),
                 };
                 hows.push(How::Erase);
                 hows.push(How::Manual(Layout::new(&disk)));
@@ -1653,6 +1694,8 @@ impl Ui {
                 let chosen = ui.how.borrow().clone();
                 let row = hows.iter().position(|h| match (h, chosen.as_ref()) {
                     (How::Manual(_), Some(How::Manual(_))) => true,
+                    // The chosen one was made smaller with the slider.
+                    (How::Beside(_), Some(How::Beside(_))) => true,
                     (h, chosen) => Some(h) == chosen,
                 });
                 ui.hows.replace(hows);
@@ -1676,6 +1719,121 @@ impl Ui {
                 }
             }
         ));
+    }
+
+    fn size_page(self: &Rc<Self>) -> gtk::Widget {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        content.append(&self.room_bar);
+        let labels = gtk::Box::builder().homogeneous(true).build();
+        for (label, align) in [(&self.room_left, 0.0), (&self.room_right, 1.0)] {
+            label.add_css_class("title-3");
+            label.set_xalign(align);
+            labels.append(label);
+        }
+        content.append(&labels);
+        content.append(&self.room_scale);
+        let ui = self;
+        self.room_scale.connect_value_changed(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.refresh_room()
+        ));
+        self.room_bar.set_draw_func(glib::clone!(
+            #[strong]
+            ui,
+            move |_, cr, width, height| ui.draw_room(cr, f64::from(width), f64::from(height))
+        ));
+        page(
+            "Move the slider to choose how much room Adamite gets. The rest stays as it is.",
+            &content,
+        )
+    }
+
+    /// Half of the room, so that neither gets too little before anyone moved the slider.
+    fn reset_room(&self) {
+        let Some(max) = self.room.borrow().clone() else {
+            return;
+        };
+        // Windows is on the left of the bar, so Adamite gets more toward the left.
+        self.room_scale.set_inverted(max.shrink.is_some());
+        let (min, max) = (MIN_SIZE as f64 / 1e9, max.size as f64 / 1e9);
+        let step = ((max - min) / 100.0).max(1.0).round();
+        self.room_scale.set_adjustment(&gtk::Adjustment::new(
+            ((min + max) / 2.0).round(),
+            min,
+            max,
+            step,
+            step * 10.0,
+            0.0,
+        ));
+    }
+
+    /// The way next to Windows, with as much room as the slider says.
+    fn sized(&self) -> Option<Beside> {
+        let max = self.room.borrow().clone()?;
+        let disk = self.disk.borrow().clone()?;
+        let bytes = (self.room_scale.value() * 1e9) as u64;
+        Some(beside::sized(&disk, &max, bytes))
+    }
+
+    fn refresh_room(&self) {
+        let (Some(way), Some(disk)) = (self.sized(), self.disk.borrow().clone()) else {
+            return;
+        };
+        let adamite = format!("Adamite gets {}", size(way.size));
+        match self.room.borrow().as_ref().and_then(|m| m.shrink) {
+            Some((number, _)) => {
+                let windows = disk.parts.iter().find(|p| p.number == number);
+                let keeps = way.shrink.map(|s| s.1).or(windows.map(|w| w.size));
+                self.room_left.set_label(&format!(
+                    "Windows keeps {}",
+                    keeps.map_or(String::new(), size)
+                ));
+                self.room_right.set_label(&adamite);
+            }
+            None => {
+                let max = self.room.borrow().as_ref().map_or(0, |m| m.size);
+                self.room_left.set_label(&adamite);
+                self.room_right
+                    .set_label(&format!("{} stays free", size(max - way.size)));
+            }
+        }
+        self.room_bar.queue_draw();
+    }
+
+    /// Windows, or the free space, and Adamite, in the colors of the partition editor.
+    fn draw_room(&self, cr: &gtk::cairo::Context, width: f64, height: f64) {
+        let (Some(way), Some(max), Some(disk)) = (
+            self.sized(),
+            self.room.borrow().clone(),
+            self.disk.borrow().clone(),
+        ) else {
+            return;
+        };
+        let until = max.start + max.size;
+        let windows = max
+            .shrink
+            .and_then(|(n, _)| disk.parts.iter().find(|p| p.number == n));
+        let from = windows.map_or(max.start, |w| w.start);
+        let total = (until - from) as f64;
+        let ntfs = (0.33, 0.52, 0.86, 1.0);
+        let free = (1.0, 1.0, 1.0, 0.08);
+        let adamite = (0.25, 0.88, 0.82, 1.0);
+        let pieces = if windows.is_some() {
+            [(from, way.start, ntfs), (way.start, until, adamite)]
+        } else {
+            [
+                (from, way.start + way.size, adamite),
+                (way.start + way.size, until, free),
+            ]
+        };
+        for (start, end, (r, g, b, a)) in pieces {
+            let x = (start - from) as f64 / total * width;
+            let w = (end - start) as f64 / total * width;
+            cr.set_source_rgba(r, g, b, a);
+            cr.rectangle(x + 1.0, 0.0, (w - 2.0).max(0.0), height);
+            let _ = cr.fill();
+        }
     }
 
     fn parts_page(&self) -> gtk::Widget {
@@ -2509,6 +2667,7 @@ impl Ui {
             }
         {
             let step = scale.adjustment().step_increment();
+            let by = if scale.is_inverted() { -by } else { by };
             scale.set_value(scale.value() + f64::from(by) * step);
             return;
         }
@@ -2713,6 +2872,26 @@ fn disk_row(disk: &Disk) -> gtk::ListBoxRow {
 }
 
 /// A way to install, in a heading and a line, and for the summary.
+/// The way with the most room, in the list of ways to install.
+fn room_words(way: &Beside) -> (String, String) {
+    match way.shrink {
+        Some(_) => (
+            "Next to Windows".into(),
+            format!(
+                "Windows gets smaller, and you choose how much room Adamite gets: up to {}.",
+                size(way.size)
+            ),
+        ),
+        None => (
+            "In the free space".into(),
+            format!(
+                "Up to {} for Adamite. Nothing else on the disk changes.",
+                size(way.size)
+            ),
+        ),
+    }
+}
+
 fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
     let adamite = size(way.size);
     match way.shrink {
@@ -2734,7 +2913,7 @@ fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
 
 fn how_row(disk: &Disk, how: &How) -> gtk::ListBoxRow {
     let (title, about) = match how {
-        How::Beside(way) => beside_words(Some(disk), way),
+        How::Beside(way) => room_words(way),
         How::Manual(_) => (
             "Change the partitions yourself".into(),
             "Delete, make and resize partitions, and choose where Adamite goes. Nothing changes before \

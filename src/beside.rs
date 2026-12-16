@@ -7,8 +7,6 @@ pub const MIB: u64 = 1 << 20;
 const GB: u64 = 1_000_000_000;
 /// What Windows keeps on top of what it uses, for its updates and files.
 const WINDOWS_SPARE: u64 = 20 * GB;
-/// The sizes offered for Adamite, if there's room. The most there's room for is offered too.
-const SIZES: [u64; 6] = [32, 64, 128, 256, 512, 1024];
 
 /// One way to put Adamite next to what's there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,12 +20,9 @@ pub struct Beside {
     pub esp: u32,
 }
 
-/// The ways there are, the smallest first. `ntfs_min` says how small an NTFS partition can get, and runs
-/// only if there isn't enough free space.
-pub fn ways(
-    disk: &Disk,
-    ntfs_min: impl Fn(u32) -> Result<u64, String>,
-) -> Result<Vec<Beside>, String> {
+/// The way with the most room for Adamite. `ntfs_min` says how small an NTFS partition can get, and runs
+/// only if there isn't enough free space. `sized` makes it smaller.
+pub fn room(disk: &Disk, ntfs_min: impl Fn(u32) -> Result<u64, String>) -> Result<Beside, String> {
     let esp = esp(disk)?;
     let mut parts: Vec<&Part> = disk.parts.iter().collect();
     parts.sort_by_key(|p| p.start);
@@ -52,12 +47,12 @@ pub fn ways(
         .filter(|(_, size)| *size >= MIN_SIZE)
         .max_by_key(|f| f.1)
     {
-        return Ok(vec![Beside {
+        return Ok(Beside {
             shrink: None,
             start,
             size,
             esp,
-        }]);
+        });
     }
 
     // Windows' own partition is the largest of its data partitions. Its recovery partition is NTFS too.
@@ -90,29 +85,40 @@ pub fn ways(
             keeps / GB
         ));
     }
-    let mut sizes: Vec<u64> = SIZES
-        .iter()
-        .map(|gb| gb * GB)
-        .filter(|s| *s <= room)
-        .collect();
-    // The most there's room for, unless that's about the largest size already.
-    if sizes.last().is_none_or(|last| room - last > 16 * GB) {
-        sizes.push(room);
+    Ok(sized(
+        disk,
+        &Beside {
+            shrink: Some((windows.number, 0)),
+            start: until - room,
+            size: room,
+            esp,
+        },
+        room,
+    ))
+}
+
+/// The same way with less room for Adamite. Its partition stays at the end of the room, and Windows, or
+/// the free space, keeps the rest.
+pub fn sized(disk: &Disk, max: &Beside, size: u64) -> Beside {
+    let until = max.start + max.size;
+    let size = size.clamp(MIN_SIZE, max.size);
+    let Some((number, _)) = max.shrink else {
+        return Beside {
+            size: down(size),
+            ..max.clone()
+        };
+    };
+    let start = down(until - size);
+    let windows = disk.parts.iter().find(|p| p.number == number);
+    let shrink = windows
+        .filter(|w| start < up(w.start + w.size))
+        .map(|w| (number, start - w.start));
+    Beside {
+        shrink,
+        start,
+        size: until - start,
+        esp: max.esp,
     }
-    Ok(sizes
-        .into_iter()
-        .map(|size| {
-            let start = down(until - size);
-            let shrink = (start < up(windows.start + windows.size))
-                .then(|| (windows.number, start - windows.start));
-            Beside {
-                shrink,
-                start,
-                size: until - start,
-                esp,
-            }
-        })
-        .collect())
 }
 
 fn esp(disk: &Disk) -> Result<u32, String> {
@@ -205,13 +211,21 @@ mod tests {
     #[test]
     fn makes_windows_smaller() {
         let disk = windows(512, 512 * GB / MIB - 117 - 1 - 1024);
-        let ways = ways(&disk, |n| {
+        let max = room(&disk, |n| {
             assert_eq!(n, 3);
             Ok(60 * GB)
         })
         .unwrap();
+        assert_eq!(max.size / GB, 430);
+        let ways: Vec<Beside> = [1, 32, 128, 430, 999]
+            .map(|gb| sized(&disk, &max, gb * GB))
+            .into();
         let sizes: Vec<u64> = ways.iter().map(|w| w.size / GB).collect();
-        assert_eq!(sizes, [32, 64, 128, 256, 430]);
+        assert_eq!(
+            sizes,
+            [32, 32, 128, 430, 430],
+            "never less than 32 GB or more than there's room for"
+        );
         let c = &disk.parts[2];
         for way in &ways {
             let (number, keeps) = way.shrink.unwrap();
@@ -235,20 +249,25 @@ mod tests {
     fn uses_free_space_without_asking_windows() {
         // C: left 200 GB free.
         let disk = windows(512, 250 * GB / MIB);
-        let ways = ways(&disk, |_| panic!("no need to look at Windows")).unwrap();
-        assert_eq!(ways.len(), 1);
-        assert_eq!(ways[0].shrink, None);
-        assert_eq!(ways[0].start, disk.parts[2].start + disk.parts[2].size);
-        assert!(ways[0].size > 200 * GB);
+        let max = room(&disk, |_| panic!("no need to look at Windows")).unwrap();
+        assert_eq!(max.shrink, None);
+        assert_eq!(max.start, disk.parts[2].start + disk.parts[2].size);
+        assert!(max.size > 200 * GB);
+        let less = sized(&disk, &max, 64 * GB);
+        assert_eq!(
+            (less.start, less.size / MIB),
+            (max.start, 64 * GB / MIB),
+            "the rest stays free"
+        );
     }
 
     #[test]
     fn says_why_not() {
         let mut full = windows(128, 128 * GB / MIB - 117 - 1 - 1024);
-        let err = ways(&full, |_| Ok(100 * GB)).unwrap_err();
+        let err = room(&full, |_| Ok(100 * GB)).unwrap_err();
         assert!(err.contains("Windows has to keep 120 GB"), "{err}");
         assert!(
-            ways(&full, |_| Err(why_not(
+            room(&full, |_| Err(why_not(
                 "Windows is hibernated, refused to mount."
             )))
             .unwrap_err()
@@ -256,12 +275,12 @@ mod tests {
         );
         full.parts[2].fstype = "BitLocker".into();
         assert!(
-            ways(&full, |_| unreachable!())
+            room(&full, |_| unreachable!())
                 .unwrap_err()
                 .contains("BitLocker")
         );
         full.parts.remove(0);
-        assert!(ways(&full, |_| unreachable!()).unwrap_err().contains("EFI"));
+        assert!(room(&full, |_| unreachable!()).unwrap_err().contains("EFI"));
     }
 
     #[test]

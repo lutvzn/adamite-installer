@@ -47,9 +47,9 @@ fn main() {
         how: match env::var_os("BESIDE") {
             _ if env::var_os("MANUAL").is_some() => How::Manual(manual(&disk)),
             Some(_) => {
-                let ways = beside::ways(&disk, |n| beside::ntfs_min(&disk.partition(n)))
+                let max = beside::room(&disk, |n| beside::ntfs_min(&disk.partition(n)))
                     .unwrap_or_else(|why| panic!("{why}"));
-                How::Beside(ways.last().expect("a way").clone())
+                How::Beside(max)
             }
             None => How::Erase,
         },

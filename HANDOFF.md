@@ -71,8 +71,10 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 4. **Disk:** one card per disk, with its name, size, and whether it's internal, USB or an SD card. Says if
    it has Windows or other partitions on it. See "Choosing a disk safely".
 5. **Where to install:** next to what's on the disk, or erase it all (`src/beside.rs`). Free space of 32 GB
-   or more is used as it is. Otherwise Windows' largest data partition can shrink, to one of a few sizes for
-   Adamite, while Windows keeps what `ntfsresize --info` says it uses plus 20 GB. BitLocker, a Windows that
+   or more is used. Otherwise Windows' largest data partition can shrink, while it keeps what
+   `ntfsresize --info` says it uses plus 20 GB. Either is one row; Next opens **Room for Adamite** (counted
+   as the same step), where a slider chooses Adamite's size from 32 GB to all the room, with a bar of
+   Windows and Adamite. It starts in the middle. BitLocker, a Windows that
    didn't shut down fully, or no EFI partition each say why it can't. Next to Windows, `ntfsresize` and
    `sfdisk` make room, Adamite gets a btrfs partition and `bootc install to-filesystem`, the EFI partition is
    shared, and `/boot/grub2/custom.cfg` adds a Windows entry and shows GRUB's menu for 5 seconds. The old
