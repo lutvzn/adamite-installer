@@ -60,19 +60,22 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 1. **Welcome:** Adamite's wordmark, what will happen, and a checklist of the controls that work. The
    wordmark is `res/branding/adamite-wordmark-dark.png` from Adamite's repository, copied to `data/`. Lists anything that would stop the
    installation, such as no suitable disk or too little memory, before asking any questions.
-2. **Keyboard, then time zone:** two pages, each with a list that fills a second one, because both don't fit on a
+2. **Internet:** whether it's online, and the Wi-Fi networks in reach, through `nmcli` (`src/network.rs`).
+   Choosing one asks for its password if it needs one. Next always works, since a cable or installing from
+   the USB stick needs no Wi-Fi. The list loads during Welcome already, so the page opens with it.
+3. **Keyboard, then time zone:** two pages, each with a list that fills a second one, because both don't fit on a
    7-inch screen. The layout is for physical keyboards, and starts as US. It also applies to the installer itself,
-   so a password typed there is the same later. There's no network to guess the time zone from, so the user
+   so a password typed there is the same later. The time zone isn't guessed from the network, so the user
    chooses it.
-3. **Disk:** one card per disk, with its name, size, and whether it's internal, USB or an SD card. Says if
+4. **Disk:** one card per disk, with its name, size, and whether it's internal, USB or an SD card. Says if
    it has Windows or other partitions on it. See "Choosing a disk safely".
-4. **User:** full name, username and password. The username is suggested from the full name. The password
+5. **User:** full name, username and password. The username is suggested from the full name. The password
    is typed twice and can be shown. Both IDs are 1000, unless a box is ticked that shows them. Then they can
    be any number from 1000 to 60000, which is the range `/etc/login.defs` gives people. The image uses none of those (checked). The user can use `sudo` (group `wheel`), and root is locked.
-5. **Confirm:** repeats every choice, names the disk, and says that everything on it will be erased.
+6. **Confirm:** repeats every choice, names the disk, and says that everything on it will be erased.
    Starting means holding the button or A for 2 seconds, so a stray tap can't do it.
-6. **Progress:** the current step in plain words, with a moving bar. No percentage unless it's a real one.
-7. **Done:** restart, and a reminder to take out the USB stick.
+7. **Progress:** the current step in plain words, with a moving bar. No percentage unless it's a real one.
+8. **Done:** restart, and a reminder to take out the USB stick.
 
 **On every screen:**
 

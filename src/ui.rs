@@ -16,6 +16,7 @@ use crate::install::{self, Choices, Failure, Step};
 use crate::keyboard::{self, GAMEPAD, Press};
 use crate::lists::{self, Group, Item};
 use crate::machine;
+use crate::network::{self, Wifi};
 use crate::user::{self, User};
 
 /// How long the last button has to be held. A stray tap must not erase a disk.
@@ -24,6 +25,7 @@ const HOLD: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Welcome,
+    Network,
     Keyboard,
     TimeZone,
     Disk,
@@ -36,8 +38,9 @@ enum Page {
 
 impl Page {
     /// The questions, in their order.
-    const QUESTIONS: [Self; 6] = [
+    const QUESTIONS: [Self; 7] = [
         Self::Welcome,
+        Self::Network,
         Self::Keyboard,
         Self::TimeZone,
         Self::Disk,
@@ -48,6 +51,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::Welcome => "Install Adamite",
+            Self::Network => "Internet",
             Self::Keyboard => "Physical keyboard",
             Self::TimeZone => "Time zone",
             Self::Disk => "Disk",
@@ -201,6 +205,16 @@ struct Ui {
     power: gtk::Button,
     battery: gtk::Label,
     problems: gtk::Box,
+    /// Says whether it's online, and what went wrong connecting.
+    online: gtk::Label,
+    wifi_list: gtk::ListBox,
+    wifis: RefCell<Vec<Wifi>>,
+    wifi_password: gtk::Entry,
+    join: gtk::Button,
+    /// The status stays as it is meanwhile.
+    joining: Cell<bool>,
+    /// Why the last try didn't connect. Shown until it's online.
+    join_failed: RefCell<String>,
     layouts: Lists,
     zones: Lists,
     disk_list: gtk::ListBox,
@@ -309,6 +323,13 @@ pub fn open() {
         power,
         battery,
         problems: gtk::Box::new(gtk::Orientation::Vertical, 8),
+        online: text(""),
+        wifi_list: list("Wi-Fi network"),
+        wifis: RefCell::default(),
+        wifi_password: entry(true),
+        join: bar_button("Connect"),
+        joining: Cell::default(),
+        join_failed: RefCell::default(),
         layouts: Lists::new(lists::layouts(), ["Layout", "Variant"]),
         zones: Lists::new(lists::time_zones(), ["Region", "City"]),
         disk_list: list("Disk"),
@@ -353,6 +374,7 @@ pub fn open() {
     ui.add_pages();
     ui.connect_bar();
     ui.connect_lists();
+    ui.refresh_join();
     ui.connect_fields();
     ui.connect_hold();
     ui.connect_escape();
@@ -377,6 +399,7 @@ impl Ui {
             self.stack.add_named(content, Some(&page.name()));
         };
         add(Page::Welcome, &self.welcome_page());
+        add(Page::Network, &self.network_page());
         add(
             Page::Keyboard,
             &page(
@@ -522,6 +545,26 @@ impl Ui {
         }
         content.append(&controls);
         page("", &content)
+    }
+
+    fn network_page(&self) -> gtk::Widget {
+        self.online.add_css_class("heading");
+        self.wifi_password.set_hexpand(true);
+        self.wifi_password
+            .update_property(&[gtk::accessible::Property::Label("Wi-Fi password")]);
+        self.wifi_password
+            .set_placeholder_text(Some("Wi-Fi password"));
+        let join = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        join.append(&self.wifi_password);
+        join.append(&self.join);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.append(&self.online);
+        content.append(&scrolled(&self.wifi_list));
+        content.append(&join);
+        page(
+            "Adamite is downloaded while installing. Choose a Wi-Fi network, or connect a cable.",
+            &content,
+        )
     }
 
     fn user_page(&self) -> gtk::Widget {
@@ -718,6 +761,32 @@ impl Ui {
                 ui.next.grab_focus();
             }
         ));
+        self.wifi_list.connect_row_selected(glib::clone!(
+            #[strong]
+            ui,
+            move |_, _| ui.refresh_join()
+        ));
+        self.wifi_list.connect_row_activated(glib::clone!(
+            #[strong]
+            ui,
+            move |_, _| {
+                if WidgetExt::is_visible(&ui.wifi_password) {
+                    ui.wifi_password.grab_focus();
+                } else {
+                    ui.join();
+                }
+            }
+        ));
+        self.wifi_password.connect_activate(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.join()
+        ));
+        self.join.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.join()
+        ));
         self.offline.connect_toggled(glib::clone!(
             #[strong]
             ui,
@@ -787,6 +856,8 @@ impl Ui {
                 ui,
                 move |_| ui.fields.message.set_visible(false)
             ));
+        }
+        for entry in self.fields.all().into_iter().chain([&self.wifi_password]) {
             let touch = gtk::GestureClick::builder()
                 .touch_only(true)
                 .propagation_phase(gtk::PropagationPhase::Capture)
@@ -1007,6 +1078,7 @@ impl Ui {
         match page {
             Page::Confirm => self.fill_summary(),
             Page::Disk => self.look_for_disks(),
+            Page::Network => self.look_for_networks(),
             _ => {}
         }
         // Otherwise GTK moves the focus to the first row of the next page's list, and selects it.
@@ -1027,6 +1099,7 @@ impl Ui {
             Page::Keyboard => Some(&self.layouts.first),
             Page::TimeZone => Some(&self.zones.first),
             Page::Disk => Some(&self.disk_list),
+            Page::Network => Some(&self.wifi_list),
             _ => None,
         };
         let row = lists.and_then(|list| list.selected_row().or_else(|| list.row_at_index(0)));
@@ -1068,7 +1141,8 @@ impl Ui {
             Page::Disk => self.disk.borrow().is_some(),
             _ => true,
         });
-        self.keyboard.set_visible(page == Page::User);
+        self.keyboard
+            .set_visible(matches!(page, Page::User | Page::Network));
         self.power.set_visible(question);
         for button in [&self.back, &self.next, &self.keyboard] {
             // Or the picture of the controller's button would stay behind.
@@ -1109,9 +1183,137 @@ impl Ui {
                         ui.set_disks(disks);
                         ui.show_problems(memory);
                     }
+                    // Also before, so the list is there when the page opens.
+                    if matches!(ui.page.get(), Page::Welcome | Page::Network) {
+                        ui.look_for_networks();
+                    }
                     ui.show_battery(wait(machine::battery).await);
                     ui.show_controls();
                     glib::timeout_future_seconds(2).await;
+                }
+            }
+        ));
+    }
+
+    fn look_for_networks(self: &Rc<Self>) {
+        let ui = self;
+        glib::spawn_future_local(glib::clone!(
+            #[strong]
+            ui,
+            async move {
+                let (online, wifis) = wait(|| (network::connected(), network::wifis())).await;
+                if online.is_some() {
+                    ui.join_failed.take();
+                }
+                if !ui.joining.get() {
+                    let failed = ui.join_failed.borrow().clone();
+                    ui.online.set_label(&match online {
+                        Some(name) if !name.is_empty() => format!("Connected to {name}."),
+                        Some(_) => "Connected to the internet.".into(),
+                        None if !failed.is_empty() => failed,
+                        None => "Not connected to the internet.".into(),
+                    });
+                }
+                ui.set_wifis(wifis);
+            }
+        ));
+    }
+
+    /// Like `set_disks`: the list only changes when the networks do, not their signal.
+    fn set_wifis(&self, wifis: Vec<Wifi>) {
+        let same = |a: &[Wifi], b: &[Wifi]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| a.name == b.name && a.secured == b.secured)
+        };
+        if same(&self.wifis.borrow(), &wifis) {
+            return;
+        }
+        let focused = self
+            .wifi_list
+            .state_flags()
+            .contains(gtk::StateFlags::FOCUS_WITHIN);
+        let chosen = selected(&self.wifi_list)
+            .and_then(|i| self.wifis.borrow().get(i).map(|w| w.name.clone()));
+        self.wifi_list.remove_all();
+        for wifi in &wifis {
+            let lock = if wifi.secured {
+                ", needs a password"
+            } else {
+                ""
+            };
+            self.wifi_list.append(&text_row(&format!(
+                "{}  ({}%{lock})",
+                wifi.name, wifi.signal
+            )));
+        }
+        let row = wifis.iter().position(|w| Some(&w.name) == chosen.as_ref());
+        self.wifis.replace(wifis);
+        if let Some(i) = row {
+            self.wifi_list
+                .select_row(self.wifi_list.row_at_index(i as i32).as_ref());
+        }
+        if focused {
+            match self
+                .wifi_list
+                .selected_row()
+                .or_else(|| self.wifi_list.row_at_index(0))
+            {
+                Some(row) => row.grab_focus(),
+                None => self.next.grab_focus(),
+            };
+        }
+        self.refresh_join();
+    }
+
+    fn chosen_wifi(&self) -> Option<Wifi> {
+        selected(&self.wifi_list).and_then(|i| self.wifis.borrow().get(i).cloned())
+    }
+
+    fn refresh_join(&self) {
+        let wifi = self.chosen_wifi();
+        self.wifi_password
+            .set_visible(wifi.as_ref().is_some_and(|w| w.secured));
+        self.join
+            .set_sensitive(wifi.is_some() && !self.joining.get());
+    }
+
+    fn join(self: &Rc<Self>) {
+        let Some(wifi) = self.chosen_wifi() else {
+            return;
+        };
+        if self.joining.get() {
+            return;
+        }
+        self.joining.set(true);
+        self.refresh_join();
+        self.show_keys(false);
+        self.online
+            .set_label(&format!("Connecting to {}…", wifi.name));
+        let password = self.wifi_password.text().to_string();
+        let ui = self;
+        glib::spawn_future_local(glib::clone!(
+            #[strong]
+            ui,
+            async move {
+                let name = wifi.name.clone();
+                let result = wait(move || network::connect(&wifi, &password)).await;
+                ui.joining.set(false);
+                ui.refresh_join();
+                match result {
+                    Ok(()) => {
+                        ui.wifi_password.set_text("");
+                        ui.look_for_networks();
+                        ui.next.grab_focus();
+                    }
+                    Err(why) => {
+                        let message = format!("Couldn't connect to {name}. {why}");
+                        ui.join_failed.replace(message.clone());
+                        ui.online.set_label(&message);
+                        ui.online
+                            .announce(&message, gtk::AccessibleAnnouncementPriority::High);
+                    }
                 }
             }
         ));
@@ -1830,7 +2032,8 @@ mod tests {
     #[test]
     fn pages_in_order() {
         assert_eq!(Page::Welcome.step(-1), None);
-        assert_eq!(Page::Welcome.step(1), Some(Page::Keyboard));
+        assert_eq!(Page::Welcome.step(1), Some(Page::Network));
+        assert_eq!(Page::Network.step(1), Some(Page::Keyboard));
         assert_eq!(Page::User.step(1), Some(Page::Confirm));
         assert_eq!(Page::Confirm.step(1), None);
         for page in [Page::Installing, Page::Done, Page::Failed] {

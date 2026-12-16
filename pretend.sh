@@ -5,7 +5,7 @@ set -e
 system=/run/adamite-target/ostree/deploy/default
 case ${0##*/} in
 setup)
-    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online; do
+    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online nmcli; do
         ln -sf /w/pretend.sh "/usr/local/bin/$name"
     done
     # So that installing from the USB stick is offered too.
@@ -51,4 +51,17 @@ mokutil)
     ;;
 systemctl) echo "pretending to $*" >&2 ;;
 systemd-inhibit) exec cat ;;
+nmcli)
+    # PRETEND_WIFI=wrong refuses every password.
+    case $* in
+    *general*) [ -e /run/pretend-wifi ] && echo full || echo none ;;
+    *--active*) [ -e /run/pretend-wifi ] && echo 'Cafe:802-11-wireless' ;;
+    *list*) printf 'Home\\:5G:82:WPA2\nCafe:61:\nNeighbour:30:WPA2 WPA3\n' ;;
+    *connect*)
+        sleep 2
+        [ "$PRETEND_WIFI" != wrong ] || { echo 'Error: Secrets were required, but not provided.' >&2; exit 4; }
+        touch /run/pretend-wifi
+        ;;
+    esac
+    ;;
 esac

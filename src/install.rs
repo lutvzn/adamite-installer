@@ -110,7 +110,7 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         && command("nm-online", &["--quiet", "--timeout=10"], None).is_err()
     {
         return Err(
-            "This device isn't connected to the internet. Connect it and try again.".into(),
+            "This device isn't connected to the internet. Connect it on the Internet page and try again.".into(),
         );
     }
     if !choices.disk.is_unchanged()? {
