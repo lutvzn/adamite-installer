@@ -6,7 +6,7 @@ set -e
 system=/run/adamite-target/ostree/deploy/default
 case ${0##*/} in
 setup)
-    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online nmcli ntfsresize sfdisk mkfs.btrfs udevadm; do
+    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online nmcli ntfsresize sfdisk mkfs.btrfs udevadm wipefs gnome-disks; do
         ln -sf /w/pretend.sh "/usr/local/bin/$name"
     done
     # So that installing from the USB stick is offered too.
@@ -19,9 +19,9 @@ lsblk)
         printf '"disk-seq":%s,"fstype":null,"parttypename":null,"mountpoints":[],"children":[%s]}' "$6" "$7"
     }
     # Windows 11 as it comes on a 512 GB disk. Sizes in bytes, starts in sectors of 512 bytes.
-    p() { printf '{"path":"/dev/x","type":"part","partn":%s,"start":%s,"size":%s,"fstype":"%s","parttypename":"%s","mountpoints":[]}' "$@"; }
+    p() { printf '{"path":"/dev/x","type":"part","partn":%s,"start":%s,"size":%s,"fstype":"%s","parttypename":"%s","label":"%s","mountpoints":[]}' "$1" "$2" "$3" "$4" "$5" "${6:-}"; }
     part="$(p 1 2048 104857600 vfat 'EFI System'),$(p 2 206848 16777216 '' 'Microsoft reserved')"
-    part="$part,$(p 3 239616 510909988864 ntfs 'Microsoft basic data')"
+    part="$part,$(p 3 239616 510909988864 ntfs 'Microsoft basic data' Windows)"
     part="$part,$(p 4 998115328 1073741824 ntfs 'Windows recovery environment')"
     if [ -e /run/pretend-beside ]; then
         part="$part,$(p 5 $(( $(cat /run/pretend-beside) * 2048 )) 1 btrfs 'Linux filesystem')"
@@ -68,7 +68,10 @@ sfdisk)
     # Remembers where Adamite's partition starts, so lsblk shows it.
     case $* in *--append*) sed -n 's/^start=\([0-9]*\)MiB.*/\1/p' >/run/pretend-beside ;; *) cat >/dev/null ;; esac
     ;;
-mkfs.btrfs | udevadm) ;;
+mkfs.btrfs | udevadm | wipefs) ;;
+gnome-disks)
+    sleep 3
+    ;;
 nmcli)
     # PRETEND_WIFI=wrong refuses every password.
     case $* in

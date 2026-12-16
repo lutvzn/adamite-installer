@@ -238,6 +238,8 @@ struct Ui {
     space_note: gtk::Label,
     hows: RefCell<Vec<How>>,
     how: RefCell<Option<How>>,
+    /// Opens GNOME Disks, to change the partitions by hand.
+    edit_parts: gtk::Button,
     start_label: gtk::Label,
     /// Something is wrong that only another PC or USB stick fixes.
     blocked: Cell<bool>,
@@ -369,6 +371,10 @@ pub fn open() {
         space_note: text(""),
         hows: RefCell::default(),
         how: RefCell::default(),
+        edit_parts: gtk::Button::builder()
+            .label("Change partitions in GNOME Disks")
+            .halign(gtk::Align::Start)
+            .build(),
         start_label: gtk::Label::new(None),
         blocked: Cell::new(true),
         refuses_adamite: Cell::default(),
@@ -462,6 +468,7 @@ impl Ui {
         self.space_note.add_css_class("dim-label");
         space.append(&self.space_note);
         space.append(&scrolled(&self.space_list));
+        space.append(&self.edit_parts);
         add(
             Page::Space,
             &page(
@@ -729,7 +736,7 @@ impl Ui {
                 // What's on the disk changed, but it has to be the same disk.
                 let disk = ui.disk.borrow().as_ref().and_then(Disk::refreshed);
                 ui.disk.replace(disk);
-                let beside = matches!(*ui.how.borrow(), Some(How::Beside(_)));
+                let beside = !matches!(*ui.how.borrow(), Some(How::Erase) | None);
                 ui.go(match ui.disk.borrow().is_some() {
                     // The partitions changed, so the ways to fit Adamite in may have too.
                     true if beside => Page::Space,
@@ -852,6 +859,11 @@ impl Ui {
                 ui.how.replace(how);
                 ui.refresh_bar();
             }
+        ));
+        self.edit_parts.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.edit_partitions()
         ));
         self.space_list.connect_row_activated(glib::clone!(
             #[strong]
@@ -1483,11 +1495,22 @@ impl Ui {
                     Err(_) => Vec::new(),
                 };
                 hows.push(How::Erase);
-                match &found {
-                    Err(why) => ui
+                let own = if disk.parts.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    beside::own_choices(&disk)
+                };
+                for how in own.as_ref().map_or(&[][..], Vec::as_slice) {
+                    if !hows.contains(how) {
+                        hows.push(how.clone());
+                    }
+                }
+                match (&found, &own) {
+                    (Err(why), _) => ui
                         .space_note
                         .set_label(&format!("Adamite can't go next to what's there. {why}")),
-                    Ok(_) => ui.space_note.set_visible(false),
+                    (_, Err(why)) => ui.space_note.set_label(why),
+                    _ => ui.space_note.set_visible(false),
                 }
                 for how in &hows {
                     ui.space_list.append(&how_row(&disk, how));
@@ -1512,6 +1535,47 @@ impl Ui {
                         .or_else(|| ui.space_list.row_at_index(0))
                 {
                     row.grab_focus();
+                }
+            }
+        ));
+    }
+
+    /// Opens GNOME Disks on the chosen disk, and looks again once it's closed.
+    fn edit_partitions(self: &Rc<Self>) {
+        let Some(disk) = self.disk.borrow().clone() else {
+            return;
+        };
+        let child = Command::new("gnome-disks")
+            .args(["--block-device", &disk.path()])
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                self.space_note
+                    .set_label(&format!("GNOME Disks didn't open: {e}"));
+                self.space_note.set_visible(true);
+                return;
+            }
+        };
+        self.edit_parts.set_sensitive(false);
+        self.space_note
+            .set_label("Change the partitions in GNOME Disks, then close it to come back here.");
+        self.space_note.set_visible(true);
+        let ui = self;
+        glib::spawn_future_local(glib::clone!(
+            #[strong]
+            ui,
+            async move {
+                let _ = wait(move || child.wait()).await;
+                ui.edit_parts.set_sensitive(true);
+                let disk = wait(move || disk.refreshed()).await;
+                let gone = disk.is_none();
+                ui.disk.replace(disk);
+                if gone {
+                    // Something on it is in use now, or it was unplugged.
+                    ui.go(Page::Disk);
+                } else if ui.page.get() == Page::Space {
+                    ui.look_for_room();
                 }
             }
         ));
@@ -1652,8 +1716,8 @@ impl Ui {
             Some((
                 "How",
                 match &*self.how.borrow() {
-                    Some(How::Beside(way)) => {
-                        let (title, about) = beside_words(disk.as_ref(), way);
+                    Some(how @ (How::Beside(_) | How::Partition { .. })) => {
+                        let (title, about) = how_words(disk.as_ref(), how);
                         format!("{title}. {about}")
                     }
                     _ => "Erase the whole disk".into(),
@@ -1711,6 +1775,10 @@ impl Ui {
                  they can be lost. Windows checks its disk once when it starts next, which is normal."
             }
             (Some(How::Beside(_)), _) => "Nothing else on this disk changes.",
+            (Some(How::Partition { .. }), _) => {
+                "Everything on this partition will be erased. There's no way back. Nothing else on the \
+                 disk changes."
+            }
             (_, Some(disk)) if disk.windows => {
                 "Windows and everything else on this disk will be erased. There's no way back."
             }
@@ -1721,6 +1789,7 @@ impl Ui {
                 shrink: Some(_), ..
             })) => "Hold to make Windows smaller and install",
             Some(How::Beside(_)) => "Hold to install",
+            Some(How::Partition { .. }) => "Hold to erase the partition and install",
             _ => "Hold to erase the disk and install",
         });
         let mut warnings = vec![erased];
@@ -1745,12 +1814,13 @@ impl Ui {
         };
         let copying = match &how {
             How::Erase => "Erasing the disk and copying Adamite",
-            How::Beside(_) => "Copying Adamite",
+            How::Beside(_) | How::Partition { .. } => "Copying Adamite",
         };
         let making_room = match &how {
             How::Beside(Beside {
                 shrink: Some(_), ..
             }) => "Making Windows smaller",
+            How::Partition { .. } => "Erasing the partition",
             _ => "Making room for Adamite",
         };
         let choices = Choices {
@@ -1818,7 +1888,9 @@ impl Ui {
     fn show_failure(self: &Rc<Self>, failure: &Failure) {
         let disk = if failure.disk_changed {
             match &*self.how.borrow() {
-                Some(How::Beside(_)) => "The disk has already been changed.",
+                Some(How::Beside(_) | How::Partition { .. }) => {
+                    "The disk has already been changed."
+                }
                 _ => "The disk has already been erased.",
             }
         } else {
@@ -2174,9 +2246,42 @@ fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
     }
 }
 
+/// Any way but erasing the whole disk, in a heading and a line.
+fn how_words(disk: Option<&Disk>, how: &How) -> (String, String) {
+    match how {
+        How::Beside(way) => beside_words(disk, way),
+        How::Partition { number, .. } => {
+            let part = disk.and_then(|d| d.parts.iter().find(|p| p.number == *number));
+            let name = part
+                .map(|p| {
+                    if p.label.is_empty() {
+                        p.kind.clone()
+                    } else {
+                        p.label.clone()
+                    }
+                })
+                .filter(|n| !n.is_empty())
+                .map_or(String::new(), |n| format!(": {n}"));
+            let what = part.map_or(String::new(), |p| {
+                let fs = if p.fstype.is_empty() {
+                    "Empty"
+                } else {
+                    &p.fstype
+                };
+                format!("{fs}, {}. ", size(p.size))
+            });
+            (
+                format!("Partition {number}{name}"),
+                format!("{what}Erase it and put Adamite there."),
+            )
+        }
+        How::Erase => (String::new(), String::new()),
+    }
+}
+
 fn how_row(disk: &Disk, how: &How) -> gtk::ListBoxRow {
     let (title, about) = match how {
-        How::Beside(way) => beside_words(Some(disk), way),
+        How::Beside(_) | How::Partition { .. } => how_words(Some(disk), how),
         How::Erase => (
             "Erase the whole disk".into(),
             if disk.windows {

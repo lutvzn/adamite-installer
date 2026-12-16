@@ -41,6 +41,11 @@ pub enum How {
     Erase,
     /// Next to what's there, mostly Windows.
     Beside(Beside),
+    /// Into a partition that's erased, with the EFI partition that's on the disk already.
+    Partition {
+        number: u32,
+        esp: u32,
+    },
 }
 
 /// Where the installed Adamite comes from.
@@ -87,10 +92,13 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
                 // Nothing has run yet, so this is already in plain words.
                 Step::Checking => details,
                 // ntfsresize is safe to stop, but the partition table may already have changed.
-                Step::MakingRoom => format!(
-                    "Windows couldn't be made smaller. Windows should still start, but check that it does \
-                     before trying again. ({details})"
-                ),
+                Step::MakingRoom => match &choices.how {
+                    How::Beside(Beside { shrink: Some(_), .. }) => format!(
+                        "Windows couldn't be made smaller. Windows should still start, but check that it \
+                         does before trying again. ({details})"
+                    ),
+                    _ => format!("Adamite's partition couldn't be made. ({details})"),
+                },
                 Step::Copying => match choices.source {
                     Source::Download => "Downloading Adamite to the disk didn't work. Check the internet \
                                          connection, and that the disk is still plugged in."
@@ -171,20 +179,40 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
             command("mount", &[&choices.disk.partition(3), TARGET], None)?;
         }
-        How::Beside(way) => {
+        How::Beside(_) | How::Partition { .. } => {
             on_step(Step::MakingRoom);
-            let part = make_room(&choices.disk, way)?;
+            let (part, esp) = match &choices.how {
+                How::Beside(way) => (make_room(&choices.disk, way)?, way.esp),
+                How::Partition { number, esp } => {
+                    let part = choices.disk.partition(*number);
+                    // In the log, so it's clear afterwards what was there.
+                    command("lsblk", &["--fs", &part], None)?;
+                    command("wipefs", &["--all", &part], None)?;
+                    command(
+                        "mkfs.btrfs",
+                        &["--force", "--label", "adamite", &part],
+                        None,
+                    )?;
+                    (part, *esp)
+                }
+                How::Erase => unreachable!(),
+            };
             on_step(Step::Copying);
             command("mount", &[&part, TARGET], None)?;
             let efi = format!("{TARGET}/boot/efi");
             fs::create_dir_all(&efi).map_err(|e| format!("{efi}: {e}"))?;
-            command("mount", &[&choices.disk.partition(way.esp), &efi], None)?;
+            command("mount", &[&choices.disk.partition(esp), &efi], None)?;
+            let windows = Path::new(&efi)
+                .join("EFI/Microsoft/Boot/bootmgfw.efi")
+                .is_file();
             command("bootc", &beside_args(source()?), None)?;
             on_step(Step::SettingUp);
-            write(
-                Path::new(&format!("{TARGET}/boot/grub2/custom.cfg")),
-                WINDOWS_ENTRY,
-            )?;
+            if windows {
+                write(
+                    Path::new(&format!("{TARGET}/boot/grub2/custom.cfg")),
+                    WINDOWS_ENTRY,
+                )?;
+            }
         }
     }
     let root = deployment(Path::new(TARGET))?;

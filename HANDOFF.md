@@ -77,6 +77,9 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
    `sfdisk` make room, Adamite gets a btrfs partition and `bootc install to-filesystem`, the EFI partition is
    shared, and `/boot/grub2/custom.cfg` adds a Windows entry and shows GRUB's menu for 5 seconds. The old
    partition table is in the log (`sfdisk --dump`).
+   Below those, each partition of 32 GB or more (not EFI or Microsoft reserved) and each free space can be
+   chosen yourself: a partition is wiped and formatted, then installed to like the above. A button opens
+   GNOME Disks on the disk to change partitions by hand, and the list is read again when it closes.
 6. **User:** full name, username and password. The username is suggested from the full name. The password
    is typed twice and can be shown. Both IDs are 1000, unless a box is ticked that shows them. Then they can
    be any number from 1000 to 60000, which is the range `/etc/login.defs` gives people. The image uses none of those (checked). The user can use `sudo` (group `wheel`), and root is locked.

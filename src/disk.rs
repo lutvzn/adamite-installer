@@ -38,6 +38,8 @@ pub struct Part {
     pub fstype: String,
     /// Such as "EFI System" or "Microsoft basic data".
     pub kind: String,
+    /// The name its filesystem has, such as "Windows". Often empty.
+    pub label: String,
 }
 
 impl Disk {
@@ -72,7 +74,7 @@ impl Disk {
 pub fn list() -> Result<Vec<Disk>, String> {
     let output = Command::new("lsblk")
         .args(["--json", "--bytes", "--tree", "--output"])
-        .arg("PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,DISK-SEQ,FSTYPE,PARTTYPENAME,MOUNTPOINTS,PARTN,START")
+        .arg("PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,DISK-SEQ,FSTYPE,PARTTYPENAME,MOUNTPOINTS,PARTN,START,LABEL")
         .output()
         .map_err(|e| format!("lsblk: {e}"))?;
     if !output.status.success() {
@@ -140,6 +142,7 @@ fn part(device: &Value) -> Option<Part> {
         size: device["size"].as_u64()?,
         fstype: text("fstype"),
         kind: text("parttypename"),
+        label: text("label"),
     })
 }
 
@@ -245,7 +248,8 @@ mod tests {
                 start: 1_048_576,
                 size: 1_000_000,
                 fstype: "ntfs".into(),
-                kind: "Microsoft basic data".into()
+                kind: "Microsoft basic data".into(),
+                label: String::new(),
             }]
         );
         let linux = json!([part("btrfs", "Linux filesystem", json!([]))]);
