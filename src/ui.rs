@@ -212,6 +212,8 @@ struct Ui {
     refuses_adamite: Cell<bool>,
     fields: Fields,
     summary: gtk::Grid,
+    /// Installs from the USB stick instead of downloading. Only where that's possible.
+    offline: gtk::CheckButton,
     warnings: gtk::Box,
     start: gtk::Button,
     filling: gtk::ProgressBar,
@@ -322,6 +324,9 @@ pub fn open() {
             .column_spacing(18)
             .row_spacing(6)
             .build(),
+        offline: gtk::CheckButton::with_label(
+            "Install from this USB stick instead of downloading. Experimental, but works offline.",
+        ),
         warnings: gtk::Box::new(gtk::Orientation::Vertical, 8),
         start: gtk::Button::builder()
             .css_classes(["destructive-action", "start"])
@@ -582,6 +587,7 @@ impl Ui {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
         content.append(&self.warnings);
         content.append(&self.summary);
+        content.append(&self.offline);
         content.append(&badged(&self.start, Button::A));
         page("", &content)
     }
@@ -711,6 +717,11 @@ impl Ui {
             move |_, _| {
                 ui.next.grab_focus();
             }
+        ));
+        self.offline.connect_toggled(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.fill_summary()
         ));
     }
 
@@ -1082,20 +1093,21 @@ impl Ui {
             ui,
             async move {
                 // These can't change.
-                let (memory, refuses, source) = wait(|| {
+                let (memory, refuses, offline) = wait(|| {
                     (
                         machine::enough_memory(),
                         machine::refuses_adamite(),
-                        install::has_source(),
+                        install::can_install_offline(),
                     )
                 })
                 .await;
                 ui.refuses_adamite.set(refuses);
+                ui.offline.set_visible(offline);
                 loop {
                     if matches!(ui.page.get(), Page::Welcome | Page::Disk) {
                         let disks = wait(disk::list).await;
                         ui.set_disks(disks);
-                        ui.show_problems(memory, source);
+                        ui.show_problems(memory);
                     }
                     ui.show_battery(wait(machine::battery).await);
                     ui.show_controls();
@@ -1159,11 +1171,8 @@ impl Ui {
         self.disk.replace(None);
     }
 
-    fn show_problems(&self, memory: bool, source: bool) {
+    fn show_problems(&self, memory: bool) {
         let mut problems = Vec::new();
-        if !source {
-            problems.push("Adamite isn't on this USB stick. Write it again.");
-        }
         if !memory {
             problems.push("This device doesn't have enough memory. Adamite needs at least 4 GB.");
         }
@@ -1252,6 +1261,15 @@ impl Ui {
                     .unwrap_or_default(),
             )),
             Some((
+                "Adamite",
+                if self.offline.is_active() {
+                    "Copied from this USB stick (experimental)"
+                } else {
+                    "Downloaded while installing. Needs the internet."
+                }
+                .into(),
+            )),
+            Some((
                 "Encryption",
                 "None. Anyone who has the disk can read your files.".into(),
             )),
@@ -1303,6 +1321,11 @@ impl Ui {
             variant: variant.id.clone(),
             time_zone: zone.id.clone(),
             hostname: self.fields.hostname.text().into(),
+            source: if self.offline.is_active() {
+                install::Source::ThisStick
+            } else {
+                install::Source::Download
+            },
         };
         self.go(Page::Installing);
         let step = Arc::new(AtomicUsize::new(0));

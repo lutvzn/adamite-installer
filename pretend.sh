@@ -5,11 +5,12 @@ set -e
 system=/run/adamite-target/ostree/deploy/default
 case ${0##*/} in
 setup)
-    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit; do
+    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online; do
         ln -sf /w/pretend.sh "/usr/local/bin/$name"
     done
-    mkdir -p /run/install/repo/adamite /etc/ostree
-    touch /run/install/repo/adamite/index.json
+    # So that installing from the USB stick is offered too.
+    ln -sf /w/pretend.sh /usr/libexec/adamite-live-image
+    mkdir -p /run/rootfsbase/usr /etc/ostree
     ;;
 lsblk)
     disk() {
@@ -28,7 +29,7 @@ lsblk)
     printf ']}'
     ;;
 bootc)
-    echo 'Installing image: docker://ghcr.io/lutvzn/adamite:experimental'
+    echo "Installing image: $6"
     sleep "${PRETEND_SECONDS:-6}"
     if [ "$PRETEND" = fail ]; then
         echo 'error: Installing to disk: Creating rootfs: Input/output error (os error 5)'

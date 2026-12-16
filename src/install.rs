@@ -9,8 +9,11 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-const SOURCE: &str = "oci:/run/install/repo/adamite:adamite";
+const DOWNLOAD: &str = "docker://ghcr.io/lutvzn/adamite:latest";
 const UPDATES: &str = "ghcr.io/lutvzn/adamite:latest";
+/// Packs the live system the ISO starts, which is Adamite's image, into PACKED. Comes with the image.
+const PACK: &str = "/usr/libexec/adamite-live-image";
+const PACKED: &str = "oci:/run/adamite-live-image:adamite";
 const TARGET: &str = "/run/adamite-target";
 pub const LOG: &str = "/run/adamite-installer.log";
 
@@ -24,6 +27,16 @@ pub struct Choices {
     pub time_zone: String,
     /// The name of the device.
     pub hostname: String,
+    pub source: Source,
+}
+
+/// Where the installed Adamite comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The newest image, downloaded while installing.
+    Download,
+    /// The live system on the USB stick. Works offline, but is experimental.
+    ThisStick,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,11 +71,15 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
             reason: match reached {
                 // Nothing has run yet, so this is already in plain words.
                 Step::Checking => details,
-                Step::Copying => {
-                    "Copying Adamite to the disk didn't work. The disk or the USB stick may be \
-                                  damaged, or one of them was unplugged."
-                        .into()
-                }
+                Step::Copying => match choices.source {
+                    Source::Download => "Downloading Adamite to the disk didn't work. Check the internet \
+                                         connection, and that the disk is still plugged in."
+                        .into(),
+                    Source::ThisStick => "Copying Adamite from this USB stick didn't work. This way is \
+                                          experimental and needs about 4 GB of free memory. Try downloading \
+                                          instead."
+                        .into(),
+                },
                 Step::SettingUp => {
                     "Adamite was copied, but setting up your user didn't work.".into()
                 }
@@ -89,6 +106,13 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         Path::new("/etc/ostree/prepare-root.conf"),
         "[composefs]\nenabled = yes\n[sysroot]\nreadonly = true\n",
     )?;
+    if choices.source == Source::Download
+        && command("nm-online", &["--quiet", "--timeout=10"], None).is_err()
+    {
+        return Err(
+            "This device isn't connected to the internet. Connect it and try again.".into(),
+        );
+    }
     if !choices.disk.is_unchanged()? {
         return Err(
             "The disk isn't there any more, or something on it changed. Choose it again.".into(),
@@ -96,7 +120,14 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
     }
 
     on_step(Step::Copying);
-    command("bootc", &bootc_args(&choices.disk.path()), None)?;
+    let source = match choices.source {
+        Source::Download => DOWNLOAD,
+        Source::ThisStick => {
+            command(PACK, &[], None)?;
+            PACKED
+        }
+    };
+    command("bootc", &bootc_args(&choices.disk.path(), source), None)?;
 
     on_step(Step::SettingUp);
     // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
@@ -137,12 +168,12 @@ impl Drop for Awake {
     }
 }
 
-/// Whether the ISO has Adamite on it.
-pub fn has_source() -> bool {
-    Path::new("/run/install/repo/adamite/index.json").is_file()
+/// Whether installing from the USB stick, without the internet, is possible here.
+pub fn can_install_offline() -> bool {
+    Path::new(PACK).is_file() && Path::new("/run/rootfsbase/usr").is_dir()
 }
 
-fn bootc_args(disk: &str) -> [&str; 11] {
+fn bootc_args<'a>(disk: &'a str, source: &'a str) -> [&'a str; 11] {
     [
         "install",
         "to-disk",
@@ -150,7 +181,7 @@ fn bootc_args(disk: &str) -> [&str; 11] {
         "--filesystem",
         "btrfs",
         "--source-imgref",
-        SOURCE,
+        source,
         "--target-imgref",
         UPDATES,
         "--skip-fetch-check",
@@ -359,11 +390,18 @@ mod tests {
 
     #[test]
     fn exact_bootc_arguments() {
-        assert_eq!(
-            bootc_args("/dev/disk/by-diskseq/4").join(" "),
-            "install to-disk --wipe --filesystem btrfs --source-imgref oci:/run/install/repo/adamite:adamite \
-             --target-imgref ghcr.io/lutvzn/adamite:latest --skip-fetch-check /dev/disk/by-diskseq/4"
-        );
+        for (source, from) in [
+            (DOWNLOAD, "docker://ghcr.io/lutvzn/adamite:latest"),
+            (PACKED, "oci:/run/adamite-live-image:adamite"),
+        ] {
+            assert_eq!(
+                bootc_args("/dev/disk/by-diskseq/4", source).join(" "),
+                format!(
+                    "install to-disk --wipe --filesystem btrfs --source-imgref {from} \
+                     --target-imgref ghcr.io/lutvzn/adamite:latest --skip-fetch-check /dev/disk/by-diskseq/4"
+                )
+            );
+        }
     }
 
     #[test]

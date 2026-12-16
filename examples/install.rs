@@ -1,10 +1,11 @@
 //! Installs without a window, to test in a VM. ERASES THE DISK WITHOUT ASKING. Not on the ISO.
 //!   install                                              lists the disks
-//!   install SERIAL USERNAME FULL_NAME LAYOUT TIME_ZONE   installs, and reads the password from its input
+//!   install SERIAL USERNAME FULL_NAME LAYOUT TIME_ZONE   installs, and reads the password from its input.
+//!   It installs from the USB stick where it can, and downloads otherwise.
 
 use adamite_installer::{
     disk,
-    install::{Choices, install},
+    install::{Choices, Source, can_install_offline, install},
     user::User,
 };
 use std::{env, io, process::exit};
@@ -37,6 +38,12 @@ fn main() {
         variant: String::new(),
         time_zone: time_zone.clone(),
         hostname: "adamite".into(),
+        // The test VM has no network.
+        source: if can_install_offline() {
+            Source::ThisStick
+        } else {
+            Source::Download
+        },
     };
     if let Err(failure) = install(&choices, |step| println!("{step:?}")) {
         eprintln!("{failure:?}");
