@@ -73,8 +73,31 @@ row:selected {
   background: rgb(64 224 208 / 25%);
 }
 
-row .disk {
+row .disk,
+row .wifi {
   padding: 12px 0;
+}
+
+/* The internet: a card that says how it's connected, and one for the password. */
+.net-status,
+.join {
+  padding: 14px 16px;
+}
+
+.net-icon {
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 8%);
+}
+
+.net-icon.on,
+row .connected {
+  color: #40e0d0;
+}
+
+.net-icon.on {
+  background: rgb(64 224 208 / 18%);
 }
 
 .wordmark {

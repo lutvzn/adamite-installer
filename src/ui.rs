@@ -206,7 +206,15 @@ struct Ui {
     battery: gtk::Label,
     problems: gtk::Box,
     /// Says whether it's online, and what went wrong connecting.
-    online: gtk::Label,
+    net_icon: gtk::Image,
+    net_title: gtk::Label,
+    net_detail: gtk::Label,
+    is_online: Cell<bool>,
+    /// What NetworkManager is connected through, to mark it in the list.
+    connected_to: RefCell<String>,
+    /// The password and Connect, for the chosen network.
+    join_box: gtk::Box,
+    join_label: gtk::Label,
     wifi_list: gtk::ListBox,
     wifis: RefCell<Vec<Wifi>>,
     wifi_password: gtk::Entry,
@@ -323,7 +331,16 @@ pub fn open() {
         power,
         battery,
         problems: gtk::Box::new(gtk::Orientation::Vertical, 8),
-        online: text(""),
+        net_icon: gtk::Image::builder()
+            .pixel_size(28)
+            .css_classes(["net-icon"])
+            .build(),
+        net_title: text(""),
+        net_detail: text(""),
+        is_online: Cell::default(),
+        connected_to: RefCell::default(),
+        join_box: gtk::Box::new(gtk::Orientation::Vertical, 8),
+        join_label: text(""),
         wifi_list: list("Wi-Fi network"),
         wifis: RefCell::default(),
         wifi_password: entry(true),
@@ -548,23 +565,60 @@ impl Ui {
     }
 
     fn network_page(&self) -> gtk::Widget {
-        self.online.add_css_class("heading");
+        self.net_title.add_css_class("heading");
+        self.net_detail.add_css_class("dim-label");
+        let words = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        words.append(&self.net_title);
+        words.append(&self.net_detail);
+        let status = gtk::Box::builder()
+            .spacing(14)
+            .css_classes(["card", "net-status"])
+            .build();
+        status.append(&self.net_icon);
+        status.append(&words);
+
         self.wifi_password.set_hexpand(true);
         self.wifi_password
             .update_property(&[gtk::accessible::Property::Label("Wi-Fi password")]);
-        self.wifi_password
-            .set_placeholder_text(Some("Wi-Fi password"));
-        let join = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        join.append(&self.wifi_password);
-        join.append(&self.join);
+        self.wifi_password.set_placeholder_text(Some("Password"));
+        self.join.add_css_class("suggested-action");
+        let typing = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        typing.append(&self.wifi_password);
+        typing.append(&self.join);
+        self.join_label.add_css_class("heading");
+        self.join_box.add_css_class("card");
+        self.join_box.add_css_class("join");
+        self.join_box.append(&self.join_label);
+        self.join_box.append(&typing);
+
+        let networks = gtk::Label::builder()
+            .label("Wi-Fi networks")
+            .xalign(0.0)
+            .css_classes(["heading", "dim-label"])
+            .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        content.append(&self.online);
+        content.append(&status);
+        content.append(&networks);
         content.append(&scrolled(&self.wifi_list));
-        content.append(&join);
+        content.append(&self.join_box);
         page(
-            "Adamite is downloaded while installing. Choose a Wi-Fi network, or connect a cable.",
+            "Connecting is recommended, but not necessary. With the internet, the newest Adamite is downloaded \
+             while installing. Without it, Adamite is copied from this USB stick instead.",
             &content,
         )
+    }
+
+    fn show_network(&self, icon: &str, title: &str, detail: &str) {
+        self.net_icon.set_icon_name(Some(icon));
+        set_class(&self.net_icon, "on", self.is_online.get());
+        self.net_title.set_label(title);
+        self.net_detail.set_label(detail);
+        self.net_detail.set_visible(!detail.is_empty());
     }
 
     fn user_page(&self) -> gtk::Widget {
@@ -770,7 +824,7 @@ impl Ui {
             #[strong]
             ui,
             move |_, _| {
-                if WidgetExt::is_visible(&ui.wifi_password) {
+                if WidgetExt::is_visible(&ui.join_box) && WidgetExt::is_visible(&ui.wifi_password) {
                     ui.wifi_password.grab_focus();
                 } else {
                     ui.join();
@@ -1076,7 +1130,13 @@ impl Ui {
         self.page.set(page);
         let chosen = self.disk.borrow().is_some();
         match page {
-            Page::Confirm => self.fill_summary(),
+            Page::Confirm => {
+                // Without the internet, downloading can't work.
+                if !self.is_online.get() && self.offline.is_visible() {
+                    self.offline.set_active(true);
+                }
+                self.fill_summary();
+            }
             Page::Disk => self.look_for_disks(),
             Page::Network => self.look_for_networks(),
             _ => {}
@@ -1202,32 +1262,48 @@ impl Ui {
             ui,
             async move {
                 let (online, wifis) = wait(|| (network::connected(), network::wifis())).await;
+                ui.is_online.set(online.is_some());
                 if online.is_some() {
                     ui.join_failed.take();
                 }
                 if !ui.joining.get() {
                     let failed = ui.join_failed.borrow().clone();
-                    ui.online.set_label(&match online {
-                        Some(name) if !name.is_empty() => format!("Connected to {name}."),
-                        Some(_) => "Connected to the internet.".into(),
-                        None if !failed.is_empty() => failed,
-                        None => "Not connected to the internet.".into(),
-                    });
+                    match &online {
+                        Some(name) => ui.show_network(
+                            "network-wireless-signal-excellent-symbolic",
+                            &if name.is_empty() {
+                                "Connected to the internet".into()
+                            } else {
+                                format!("Connected to {name}")
+                            },
+                            "The newest Adamite will be downloaded while installing.",
+                        ),
+                        None if !failed.is_empty() => ui.show_network(
+                            "dialog-warning-symbolic",
+                            "Not connected",
+                            &failed,
+                        ),
+                        None => ui.show_network(
+                            "network-wireless-offline-symbolic",
+                            "Not connected",
+                            "Choose a network below, or connect a cable. You can also go on without.",
+                        ),
+                    }
                 }
-                ui.set_wifis(wifis);
+                ui.set_wifis(wifis, online.unwrap_or_default());
             }
         ));
     }
 
     /// Like `set_disks`: the list only changes when the networks do, not their signal.
-    fn set_wifis(&self, wifis: Vec<Wifi>) {
+    fn set_wifis(&self, wifis: Vec<Wifi>, connected: String) {
         let same = |a: &[Wifi], b: &[Wifi]| {
             a.len() == b.len()
                 && a.iter()
                     .zip(b)
                     .all(|(a, b)| a.name == b.name && a.secured == b.secured)
         };
-        if same(&self.wifis.borrow(), &wifis) {
+        if same(&self.wifis.borrow(), &wifis) && *self.connected_to.borrow() == connected {
             return;
         }
         let focused = self
@@ -1238,18 +1314,12 @@ impl Ui {
             .and_then(|i| self.wifis.borrow().get(i).map(|w| w.name.clone()));
         self.wifi_list.remove_all();
         for wifi in &wifis {
-            let lock = if wifi.secured {
-                ", needs a password"
-            } else {
-                ""
-            };
-            self.wifi_list.append(&text_row(&format!(
-                "{}  ({}%{lock})",
-                wifi.name, wifi.signal
-            )));
+            self.wifi_list
+                .append(&wifi_row(wifi, wifi.name == connected));
         }
         let row = wifis.iter().position(|w| Some(&w.name) == chosen.as_ref());
         self.wifis.replace(wifis);
+        self.connected_to.replace(connected);
         if let Some(i) = row {
             self.wifi_list
                 .select_row(self.wifi_list.row_at_index(i as i32).as_ref());
@@ -1273,8 +1343,19 @@ impl Ui {
 
     fn refresh_join(&self) {
         let wifi = self.chosen_wifi();
+        let connected = wifi
+            .as_ref()
+            .is_some_and(|w| *self.connected_to.borrow() == w.name);
+        self.join_box.set_visible(wifi.is_some() && !connected);
         self.wifi_password
             .set_visible(wifi.as_ref().is_some_and(|w| w.secured));
+        if let Some(wifi) = &wifi {
+            self.join_label.set_label(&if wifi.secured {
+                format!("Password for {}", wifi.name)
+            } else {
+                format!("{} is open and needs no password", wifi.name)
+            });
+        }
         self.join
             .set_sensitive(wifi.is_some() && !self.joining.get());
     }
@@ -1289,8 +1370,11 @@ impl Ui {
         self.joining.set(true);
         self.refresh_join();
         self.show_keys(false);
-        self.online
-            .set_label(&format!("Connecting to {}…", wifi.name));
+        self.show_network(
+            "network-wireless-acquiring-symbolic",
+            &format!("Connecting to {}…", wifi.name),
+            "",
+        );
         let password = self.wifi_password.text().to_string();
         let ui = self;
         glib::spawn_future_local(glib::clone!(
@@ -1310,8 +1394,8 @@ impl Ui {
                     Err(why) => {
                         let message = format!("Couldn't connect to {name}. {why}");
                         ui.join_failed.replace(message.clone());
-                        ui.online.set_label(&message);
-                        ui.online
+                        ui.show_network("dialog-warning-symbolic", "Not connected", &message);
+                        ui.net_title
                             .announce(&message, gtk::AccessibleAnnouncementPriority::High);
                     }
                 }
@@ -1910,6 +1994,68 @@ fn disk_row(disk: &Disk) -> gtk::ListBoxRow {
     both.append(&name);
     both.append(&on_it);
     gtk::ListBoxRow::builder().child(&both).build()
+}
+
+fn wifi_row(wifi: &Wifi, connected: bool) -> gtk::ListBoxRow {
+    let bars = match wifi.signal {
+        75.. => "excellent",
+        50..75 => "good",
+        25..50 => "ok",
+        _ => "weak",
+    };
+    let icon = gtk::Image::builder()
+        .icon_name(format!("network-wireless-signal-{bars}-symbolic"))
+        .pixel_size(24)
+        .build();
+    let name = text(&wifi.name);
+    name.add_css_class("heading");
+    let mut about = vec![match bars {
+        "excellent" => "Strong signal",
+        "good" => "Good signal",
+        "ok" => "Fair signal",
+        _ => "Weak signal",
+    }];
+    about.push(if wifi.secured {
+        "Needs a password"
+    } else {
+        "Open"
+    });
+    if connected {
+        about.insert(0, "Connected");
+    }
+    let about = text(&about.join(" · "));
+    about.add_css_class("dim-label");
+    let words = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    words.append(&name);
+    words.append(&about);
+    let line = gtk::Box::builder()
+        .spacing(14)
+        .css_classes(["wifi"])
+        .build();
+    line.append(&icon);
+    line.append(&words);
+    if wifi.secured {
+        line.append(
+            &gtk::Image::builder()
+                .icon_name("changes-prevent-symbolic")
+                .css_classes(["dim-label"])
+                .build(),
+        );
+    }
+    if connected {
+        line.append(
+            &gtk::Image::builder()
+                .icon_name("object-select-symbolic")
+                .css_classes(["connected"])
+                .build(),
+        );
+    }
+    gtk::ListBoxRow::builder().child(&line).build()
 }
 
 fn entry(secret: bool) -> gtk::Entry {

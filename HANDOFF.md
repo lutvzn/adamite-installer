@@ -61,8 +61,9 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
    wordmark is `res/branding/adamite-wordmark-dark.png` from Adamite's repository, copied to `data/`. Lists anything that would stop the
    installation, such as no suitable disk or too little memory, before asking any questions.
 2. **Internet:** whether it's online, and the Wi-Fi networks in reach, through `nmcli` (`src/network.rs`).
-   Choosing one asks for its password if it needs one. Next always works, since a cable or installing from
-   the USB stick needs no Wi-Fi. The list loads during Welcome already, so the page opens with it.
+   Choosing one asks for its password if it needs one. It says connecting is recommended but not necessary,
+   and Next always works. Without the internet, Confirm ticks installing from the USB stick by itself. The
+   list loads during Welcome already, so the page opens with it.
 3. **Keyboard, then time zone:** two pages, each with a list that fills a second one, because both don't fit on a
    7-inch screen. The layout is for physical keyboards, and starts as US. It also applies to the installer itself,
    so a password typed there is the same later. The time zone isn't guessed from the network, so the user
