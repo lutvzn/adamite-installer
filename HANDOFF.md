@@ -80,8 +80,16 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
    fully, or no EFI partition each say why it can't. The resize is the editor's (`resize` in
    `src/install.rs`), Adamite gets a btrfs partition and `bootc install to-filesystem`, the EFI partition is
    shared, and `/boot/grub2/custom.cfg` gets an entry for each other system's folder on it (Windows, ubuntu,
-   arch and so on) and shows GRUB's menu for 5 seconds. An EFI partition that already has a `fedora` folder
-   (Fedora, Bazzite) is refused before anything is written, because Adamite's boot files would replace it.
+   arch and so on) and shows GRUB's menu for 5 seconds. Fedora Atomic systems (Bazzite, Silverblue) are found
+   by the os-release in their ostree deployments. When the EFI partition already has a `fedora` folder
+   (Fedora, Bazzite), Adamite gets its own 512 MB EFI partition at the start of its room. bootupd only
+   installs to the first EFI partition on the disk, so the other one is marked as Linux while `bootc` runs
+   and as EFI again right after. bootupd also points the firmware's "Fedora" entry at Adamite, so the
+   other system first gets an entry with its own name (efibootmgr), which ends up second. GRUB entries
+   find each EFI partition by filesystem ID, since both have `/EFI/fedora`. Later bootloader updates,
+   Adamite's and the other's, replace shim and GRUB on every EFI partition of the disk, but not their
+   grub.cfg. In "Change the partitions yourself", choosing an EFI partition with a `fedora` folder is
+   refused before anything is written.
    The old
    partition table is in the log (`sfdisk --dump`).
    The last row, "Change the partitions yourself", opens **Partitions** (counted as the same step): a bar

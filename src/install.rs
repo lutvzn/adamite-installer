@@ -174,9 +174,23 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             .collect(),
         How::Erase => Vec::new(),
     };
-    if let How::Beside(way) = &choices.how {
-        check_efi(&choices.disk.partition(way.esp))?;
-    }
+    // Adamite's boot files go in the EFI partition's fedora folder, so another Fedora's there would be
+    // lost. Next to it, Adamite gets an EFI partition of its own.
+    let own_esp = match &choices.how {
+        How::Beside(way) => has_fedora(&choices.disk.partition(way.esp))?,
+        How::Manual(layout) => {
+            if let Some(number) = layout.kept_esp()
+                && has_fedora(&choices.disk.partition(number))?
+            {
+                return Err("The EFI partition you chose has a folder named fedora already, from Fedora or \
+                            a system based on it, such as Bazzite. Adamite's boot files would replace it, \
+                            and that system wouldn't start any more. Make a new EFI partition for Adamite."
+                    .into());
+            }
+            false
+        }
+        How::Erase => false,
+    };
     for (number, size) in shrinks {
         // Before anything is written, so that a Windows that didn't shut down fully changes nothing.
         let part = choices.disk.partition(number);
@@ -210,20 +224,70 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         How::Beside(_) | How::Manual(_) => {
             on_step(Step::MakingRoom);
             let (part, esp) = match &choices.how {
-                How::Beside(way) => (
-                    make_room(&choices.disk, way)?,
-                    choices.disk.partition(way.esp),
-                ),
+                How::Beside(way) => make_room(&choices.disk, way, own_esp)?,
                 How::Manual(layout) => apply(&choices.disk, layout)?,
                 How::Erase => unreachable!(),
             };
             on_step(Step::Copying);
+            // The other systems are on the EFI partition Adamite uses, or the one it didn't, with Fedora.
+            let others = if own_esp {
+                let How::Beside(way) = &choices.how else {
+                    unreachable!()
+                };
+                let shared = choices.disk.partition(way.esp);
+                let dir = "/run/adamite-look-efi";
+                command("mount", &["-o", "ro", &shared, dir], None)?;
+                let fedora = way.next_to.as_deref().unwrap_or("Fedora");
+                let found = other_systems(Path::new(dir), &fs_uuid(&shared)?, Some(fedora));
+                command("umount", &[dir], None)?;
+                found
+            } else {
+                String::new()
+            };
             command("mount", &[&part, TARGET], None)?;
             let efi = format!("{TARGET}/boot/efi");
             fs::create_dir_all(&efi).map_err(|e| format!("{efi}: {e}"))?;
             command("mount", &[&esp, &efi], None)?;
-            let others = other_systems(Path::new(&efi));
-            command("bootc", &beside_args(source()?), None)?;
+            let others = if own_esp {
+                others
+            } else {
+                other_systems(Path::new(&efi), &fs_uuid(&esp)?, None)
+            };
+            let source = source()?;
+            if own_esp {
+                let How::Beside(way) = &choices.how else {
+                    unreachable!()
+                };
+                // bootupd installs to the first EFI partition on the disk, which is the other Fedora's, so
+                // that one isn't one while it does.
+                // shortcut: a crash or power loss right here leaves it marked as Linux; it'd be marked
+                // back by hand with sfdisk --part-type.
+                // bootupd points the firmware's "Fedora" entry at Adamite, and that was the other one's, so
+                // it gets one with its own name. Made first, so that bootupd's goes before it.
+                let name = way.next_to.as_deref().unwrap_or("Fedora (before Adamite)");
+                command(
+                    "efibootmgr",
+                    &[
+                        "--quiet",
+                        "--create",
+                        "--disk",
+                        &choices.disk.path(),
+                        "--part",
+                        &way.esp.to_string(),
+                        "--label",
+                        name,
+                        "--loader",
+                        "\\EFI\\fedora\\shimx64.efi",
+                    ],
+                    None,
+                )?;
+                set_type(&choices.disk, way.esp, LINUX)?;
+                let installed = command("bootc", &beside_args(source), None);
+                set_type(&choices.disk, way.esp, EFI)?;
+                installed?;
+            } else {
+                command("bootc", &beside_args(source), None)?;
+            }
             on_step(Step::SettingUp);
             if !others.is_empty() {
                 write(
@@ -268,8 +332,9 @@ impl Drop for Awake {
     }
 }
 
-/// Shrinks the other system if it has to, and makes Adamite's partition. Returns that partition.
-fn make_room(disk: &Disk, way: &Beside) -> Result<String, String> {
+/// Shrinks the other system if it has to, and makes Adamite's partition, and its own EFI partition at the
+/// start of the room if `own_esp`. Returns both.
+fn make_room(disk: &Disk, way: &Beside, own_esp: bool) -> Result<(String, String), String> {
     // In the log, so the old partition table can be put back by hand.
     command("sfdisk", &["--dump", &disk.path()], None)?;
     if let Some((number, size)) = way.shrink {
@@ -280,43 +345,91 @@ fn make_room(disk: &Disk, way: &Beside) -> Result<String, String> {
             .map(|p| p.fstype.as_str());
         resize(disk, number, size, Some(fstype.unwrap_or("ntfs")), false)?;
     }
-    let line = format!(
+    let esp_size = if own_esp { OWN_ESP } else { 0 };
+    let start = way.start + esp_size;
+    let mut lines = String::new();
+    if own_esp {
+        lines.push_str(&format!(
+            "start={}MiB, size={}MiB, type={EFI}\n",
+            way.start / MIB,
+            esp_size / MIB
+        ));
+    }
+    lines.push_str(&format!(
         "start={}MiB, size={}MiB, type={LINUX}\n",
-        way.start / MIB,
-        way.size / MIB
-    );
-    command("sfdisk", &["--append", &disk.path()], Some(&line))?;
+        start / MIB,
+        (way.size - esp_size) / MIB
+    ));
+    command("sfdisk", &["--append", &disk.path()], Some(&lines))?;
     command("udevadm", &["settle"], None)?;
-    let number = disk
-        .refreshed()
-        .and_then(|d| d.parts.into_iter().find(|p| p.start == way.start))
-        .ok_or("Adamite's new partition isn't there.")?
-        .number;
-    let part = disk.partition(number);
+    let now = disk.refreshed().ok_or("The disk isn't there any more.")?;
+    let made = |at: u64| {
+        now.parts
+            .iter()
+            .find(|p| p.start == at)
+            .map(|p| disk.partition(p.number))
+            .ok_or("Adamite's new partition isn't there.")
+    };
+    let part = made(start)?;
     command(
         "mkfs.btrfs",
         &["--force", "--label", "adamite", &part],
         None,
     )?;
-    Ok(part)
+    let esp = if own_esp {
+        let esp = made(way.start)?;
+        command("mkfs.vfat", &["-F", "32", "-n", "ADAMITE", &esp], None)?;
+        esp
+    } else {
+        disk.partition(way.esp)
+    };
+    Ok((part, esp))
 }
 
-use crate::editor::LINUX;
+/// Adamite's own EFI partition, next to a Fedora that has the fedora folder on the other one.
+const OWN_ESP: u64 = 512 * MIB;
 
-/// Adamite's boot files go in the EFI partition's fedora folder, so another system's there would be lost.
-fn check_efi(partition: &str) -> Result<(), String> {
+use crate::editor::{EFI, LINUX};
+
+/// Whether an EFI partition has a fedora folder, which is where Adamite's boot files go too.
+fn has_fedora(partition: &str) -> Result<bool, String> {
     let dir = "/run/adamite-look-efi";
     fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     command("mount", &["-o", "ro", partition, dir], None)?;
     let taken = Path::new(dir).join("EFI/fedora").exists();
     command("umount", &[dir], None)?;
-    if taken {
-        return Err("The EFI partition has a folder named fedora already, from Fedora or a system based on \
-                    it, such as Bazzite. Adamite's boot files would replace it, and that system wouldn't \
-                    start any more. Install Adamite on another disk, or change the partitions yourself."
-            .into());
+    Ok(taken)
+}
+
+fn fs_uuid(partition: &str) -> Result<String, String> {
+    let (ok, said) = output("blkid", &["-s", "UUID", "-o", "value", partition])?;
+    let uuid = said.trim();
+    if !ok || uuid.is_empty() {
+        return Err(format!("{partition} has no filesystem ID."));
     }
-    Ok(())
+    Ok(uuid.to_owned())
+}
+
+fn set_type(disk: &Disk, number: u32, kind: &str) -> Result<(), String> {
+    let path = disk.path();
+    command(
+        "sfdisk",
+        &[
+            "--no-reread",
+            "--part-type",
+            &path,
+            &number.to_string(),
+            kind,
+        ],
+        None,
+    )?;
+    command("partx", &["--update", &path], None)?;
+    // So that lsblk, which bootupd asks, has the new type.
+    command(
+        "udevadm",
+        &["trigger", "--action=change", "--settle", &path],
+        None,
+    )
 }
 
 /// Tells the kernel about a changed partition table.
@@ -390,9 +503,10 @@ fn resize(
     }
 }
 
-/// A menu entry for each other system on the EFI partition, for GRUB's menu, which then shows for 5
-/// seconds instead of staying hidden. Empty if there's none. Adamite's own folder is fedora.
-fn other_systems(efi: &Path) -> String {
+/// A menu entry for each other system on the EFI partition with this filesystem ID, for GRUB's menu,
+/// which then shows for 5 seconds instead of staying hidden. Empty if there's none. The fedora folder is
+/// Adamite's own, unless it's on another EFI partition: then it's the system named `fedora`.
+fn other_systems(efi: &Path, uuid: &str, fedora: Option<&str>) -> String {
     let mut found: Vec<(String, String)> = Vec::new();
     for dir in fs::read_dir(efi.join("EFI"))
         .into_iter()
@@ -401,7 +515,11 @@ fn other_systems(efi: &Path) -> String {
     {
         let name = dir.file_name().to_string_lossy().into_owned();
         let (title, loaders): (String, &[&str]) = match name.to_lowercase().as_str() {
-            "fedora" | "boot" => continue,
+            "fedora" => match fedora {
+                Some(title) => (title.into(), &["shimx64.efi", "grubx64.efi"]),
+                None => continue,
+            },
+            "boot" => continue,
             "microsoft" => ("Windows".into(), &["Boot/bootmgfw.efi"]),
             _ => {
                 let mut title = name.clone();
@@ -418,7 +536,7 @@ fn other_systems(efi: &Path) -> String {
     for (title, loader) in &found {
         menu.push_str(&format!(
             "menuentry '{title}' {{\n  insmod part_gpt\n  insmod fat\n  insmod chain\n  \
-             search --no-floppy --file --set=root {loader}\n  chainloader {loader}\n}}\n"
+             search --no-floppy --fs-uuid --set=root {uuid}\n  chainloader {loader}\n}}\n"
         ));
     }
     if menu.is_empty() {
@@ -792,8 +910,11 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "").unwrap();
         }
-        let menu = other_systems(&efi);
+        let menu = other_systems(&efi, "AB12-CD34", None);
+        let with_fedora = other_systems(&efi, "AB12-CD34", Some("Bazzite"));
         fs::remove_dir_all(&efi).unwrap();
+        assert!(with_fedora.contains("menuentry 'Bazzite' {"));
+        assert!(with_fedora.contains("chainloader /EFI/fedora/shimx64.efi"));
         let titles: Vec<&str> = menu
             .lines()
             .filter(|l| l.starts_with("menuentry"))
@@ -807,8 +928,9 @@ mod tests {
             ]
         );
         assert!(menu.contains("chainloader /EFI/ubuntu/shimx64.efi"));
+        assert!(menu.contains("search --no-floppy --fs-uuid --set=root AB12-CD34"));
         assert!(menu.starts_with("set timeout_style=menu"));
-        assert_eq!(other_systems(Path::new("/nonexistent")), "");
+        assert_eq!(other_systems(Path::new("/nonexistent"), "x", None), "");
     }
 
     #[test]

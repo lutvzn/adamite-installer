@@ -128,6 +128,13 @@ impl Layout {
         }
     }
 
+    /// The EFI partition chosen, if it's one that's already there and keeps what's on it.
+    pub fn kept_esp(&self) -> Option<u32> {
+        let start = self.esp.filter(|_| !self.new_table)?;
+        let slot = self.slots.iter().find(|s| s.start == start)?;
+        slot.number.filter(|_| slot.format.is_none())
+    }
+
     pub fn is_for(&self, disk: &Disk) -> bool {
         self.seq == disk.seq
     }

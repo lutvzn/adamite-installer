@@ -170,18 +170,34 @@ pub fn os_name(partition: &str, fstype: &str) -> Option<String> {
     if !mounted {
         return None;
     }
-    let mut said = None;
+    let mut files = Vec::new();
     for root in ["", "@/", "root/", "@root/"] {
-        for file in ["etc/os-release", "usr/lib/os-release"] {
-            if said.is_none()
-                && let Ok(text) = std::fs::read_to_string(format!("{dir}/{root}{file}"))
-            {
-                said = parse_os_release(&text);
+        files.push(format!("{dir}/{root}etc/os-release"));
+        files.push(format!("{dir}/{root}usr/lib/os-release"));
+        // Fedora Atomic systems, such as Bazzite or Silverblue, keep theirs in ostree's deployments.
+        for stateroot in subdirs(&format!("{dir}/{root}ostree/deploy")) {
+            for deployment in subdirs(&format!("{stateroot}/deploy")) {
+                files.push(format!("{deployment}/usr/lib/os-release"));
             }
         }
     }
+    let said = files
+        .iter()
+        .find_map(|f| parse_os_release(&std::fs::read_to_string(f).ok()?));
     let _ = Command::new("umount").arg(dir).status();
     said
+}
+
+fn subdirs(dir: &str) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    found
 }
 
 fn parse_os_release(text: &str) -> Option<String> {
