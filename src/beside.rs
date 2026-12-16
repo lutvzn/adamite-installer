@@ -1,7 +1,6 @@
 //! Installing next to what's on a disk: into free space, or into space that Windows gives up.
 
 use crate::disk::{Disk, MIN_SIZE, Part};
-use crate::install::How;
 use std::process::Command;
 
 pub const MIB: u64 = 1 << 20;
@@ -114,38 +113,6 @@ pub fn ways(
             }
         })
         .collect())
-}
-
-/// Each partition and free space that Adamite fits in, for choosing yourself. A partition is erased.
-pub fn own_choices(disk: &Disk) -> Result<Vec<How>, String> {
-    let esp = esp(disk)?;
-    let mut parts: Vec<&Part> = disk.parts.iter().collect();
-    parts.sort_by_key(|p| p.start);
-    let end = down(disk.size.saturating_sub(MIB));
-    let mut hows = Vec::new();
-    let mut from = MIB;
-    for next in parts.iter().map(|p| Some(*p)).chain([None]) {
-        let to = next.map_or(end, |p| down(p.start));
-        if to.saturating_sub(from) >= MIN_SIZE {
-            hows.push(How::Beside(Beside {
-                shrink: None,
-                start: from,
-                size: to - from,
-                esp,
-            }));
-        }
-        let Some(part) = next else { break };
-        if part.size >= MIN_SIZE
-            && !matches!(part.kind.as_str(), "EFI System" | "Microsoft reserved")
-        {
-            hows.push(How::Partition {
-                number: part.number,
-                esp,
-            });
-        }
-        from = from.max(up(part.start + part.size));
-    }
-    Ok(hows)
 }
 
 fn esp(disk: &Disk) -> Result<u32, String> {
@@ -295,27 +262,6 @@ mod tests {
         );
         full.parts.remove(0);
         assert!(ways(&full, |_| unreachable!()).unwrap_err().contains("EFI"));
-    }
-
-    #[test]
-    fn lists_what_can_be_chosen() {
-        // Windows shrunk to 100 GB by hand, which left free space before recovery.
-        let disk = windows(512, 100 * GB / MIB);
-        let hows = own_choices(&disk).unwrap();
-        assert_eq!(hows.len(), 2, "{hows:?}");
-        assert_eq!(
-            hows[0],
-            How::Partition { number: 3, esp: 1 },
-            "C: but not EFI, reserved or recovery"
-        );
-        let How::Beside(free) = &hows[1] else {
-            panic!()
-        };
-        assert_eq!(free.start, disk.parts[2].start + disk.parts[2].size);
-        assert_eq!(free.start + free.size, disk.parts[3].start);
-        let mut no_efi = disk.clone();
-        no_efi.parts.remove(0);
-        assert!(own_choices(&no_efi).unwrap_err().contains("EFI"));
     }
 
     #[test]

@@ -331,3 +331,23 @@ button.key.down > :not(popover) {
   background: #5d7370;
   color: white;
 }
+
+.part-bar {
+  border-radius: 10px;
+  background: alpha(white, 0.04);
+}
+
+.swatch {
+  border-radius: 4px;
+}
+.swatch.free { background: alpha(white, 0.12); }
+.swatch.adamite { background: rgb(64, 224, 209); }
+.swatch.efi { background: rgb(230, 166, 51); }
+.swatch.ntfs { background: rgb(84, 133, 219); }
+.swatch.linux { background: rgb(128, 184, 97); }
+.swatch.other { background: rgb(140, 140, 153); }
+
+.kinds togglebutton:checked {
+  background: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}

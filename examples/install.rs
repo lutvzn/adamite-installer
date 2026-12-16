@@ -2,10 +2,14 @@
 //!   install                                              lists the disks
 //!   install SERIAL USERNAME FULL_NAME LAYOUT TIME_ZONE   installs, and reads the password from its input.
 //!   It installs from the USB stick where it can, and downloads otherwise. BESIDE=1 installs next to
-//!   what's on the disk, in the most room there is.
+//!   what's on the disk, in the most room there is. MANUAL=1 shrinks Windows as far as it goes, deletes
+//!   its recovery partition, and makes a 2 GB ext4 partition and Adamite's. MANUAL=new starts with an
+//!   empty partition table, and makes an EFI partition and Adamite's.
 
 use adamite_installer::{
-    beside, disk,
+    beside::{self, MIB},
+    disk::{self, Disk},
+    editor::{self, Fs, Item, Layout},
     install::{Choices, How, Source, can_install_offline, install},
     user::User,
 };
@@ -41,6 +45,7 @@ fn main() {
         hostname: "adamite".into(),
         // The test VM has no network.
         how: match env::var_os("BESIDE") {
+            _ if env::var_os("MANUAL").is_some() => How::Manual(manual(&disk)),
             Some(_) => {
                 let ways = beside::ways(&disk, |n| beside::ntfs_min(&disk.partition(n)))
                     .unwrap_or_else(|why| panic!("{why}"));
@@ -58,4 +63,44 @@ fn main() {
         eprintln!("{failure:?}");
         exit(1);
     }
+}
+
+fn manual(disk: &Disk) -> Layout {
+    let mut layout = Layout::new(disk);
+    let free = |l: &Layout| {
+        l.items()
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Free { start, size } => Some((start, size)),
+                Item::Slot(_) => None,
+            })
+            .max_by_key(|f| f.1)
+            .expect("free space")
+    };
+    let find = |l: &Layout, kind: &str| {
+        l.slots
+            .iter()
+            .position(|s| l.part(s).is_some_and(|p| p.kind == kind))
+            .unwrap_or_else(|| panic!("no {kind}"))
+    };
+    if env::var("MANUAL").as_deref() == Ok("new") {
+        layout.new_table();
+        layout.create(MIB, 512 * MIB, Some(Fs::Fat), true);
+    } else {
+        let windows = find(&layout, "Microsoft basic data");
+        let number = layout.slots[windows].number.unwrap();
+        let min =
+            editor::min_size(&disk.partition(number), "ntfs").expect("how small Windows gets");
+        layout.resize(windows, min);
+        layout.delete(find(&layout, "Windows recovery environment"));
+        let (start, _) = free(&layout);
+        layout.create(start, 2_000_000_000, Some(Fs::Ext4), false);
+    }
+    let (start, size) = free(&layout);
+    layout.create(start, size, None, false);
+    layout.check().expect("a layout that works");
+    for change in layout.describe() {
+        println!("{change}");
+    }
+    layout
 }

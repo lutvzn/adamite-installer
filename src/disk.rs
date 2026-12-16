@@ -6,6 +6,20 @@ use std::{fs, path::Path, process::Command};
 /// The smallest disk to offer. Adamite takes 6 GB, and an update needs room for a second version.
 pub const MIN_SIZE: u64 = 32_000_000_000;
 
+/// The size as shops print it.
+pub fn size(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 1000.0 {
+        format!("{:.1} TB", gb / 1000.0)
+    } else if gb < 1.0 {
+        format!("{:.0} MB", gb * 1000.0)
+    } else if gb < 10.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{gb:.0} GB")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Internal,

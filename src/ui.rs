@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{DirectionType, gdk, gio, glib, pango};
 
-use crate::beside::{self, Beside};
+use crate::beside::{self, Beside, MIB};
 use crate::disk::{self, Disk, Kind};
+use crate::disk::{MIN_SIZE, size};
+use crate::editor::{self, Fs, Item as Piece, Layout, MIN_PART};
 use crate::gamepad::{self, Button};
 use crate::install::{self, Choices, Failure, How, Step};
 use crate::keyboard::{self, GAMEPAD, Press};
@@ -31,6 +33,8 @@ enum Page {
     TimeZone,
     Disk,
     Space,
+    /// Partitioning by hand, after Space. Not counted as a question of its own.
+    Partitions,
     User,
     Confirm,
     Installing,
@@ -59,6 +63,7 @@ impl Page {
             Self::TimeZone => "Time zone",
             Self::Disk => "Disk",
             Self::Space => "Where to install",
+            Self::Partitions => "Partitions",
             Self::User => "Your user",
             Self::Confirm => "Ready to install",
             Self::Installing => "Installing Adamite",
@@ -193,6 +198,110 @@ impl Fields {
     }
 }
 
+/// Partitioning by hand.
+struct Parts {
+    /// The partitions as they will be. Kept while going back and forth, for the same disk.
+    layout: RefCell<Option<Layout>>,
+    items: RefCell<Vec<Piece>>,
+    /// The disk, drawn from left to right.
+    bar: gtk::DrawingArea,
+    list: gtk::ListBox,
+    note: gtk::Label,
+    actions: gtk::Box,
+    new: gtk::Button,
+    resize: gtk::Button,
+    delete: gtk::Button,
+    root: gtk::Button,
+    esp: gtk::Button,
+    table: gtk::Button,
+    undo: gtk::Button,
+    /// The size and kind of a new partition, or the new size of one.
+    card: gtk::Box,
+    card_title: gtk::Label,
+    scale: gtk::Scale,
+    size: gtk::Label,
+    kinds: gtk::Box,
+    kind_buttons: Vec<gtk::ToggleButton>,
+    ok: gtk::Button,
+    cancel: gtk::Button,
+    editing: Cell<Option<Edit>>,
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    /// In the free space that starts here.
+    Create(u64),
+    /// The partition at this index.
+    Resize(usize),
+}
+
+/// What a new partition can be: its name, its filesystem (None for Adamite's), and whether it's for EFI.
+const KINDS: [(&str, Option<Fs>, bool); 6] = [
+    ("Adamite", None, false),
+    ("EFI", Some(Fs::Fat), true),
+    ("btrfs", Some(Fs::Btrfs), false),
+    ("ext4", Some(Fs::Ext4), false),
+    ("FAT", Some(Fs::Fat), false),
+    ("NTFS", Some(Fs::Ntfs), false),
+];
+
+fn parts() -> Parts {
+    let button = |label: &str| gtk::Button::builder().label(label).build();
+    let kind_buttons: Vec<gtk::ToggleButton> = KINDS
+        .iter()
+        .map(|(name, ..)| gtk::ToggleButton::builder().label(*name).build())
+        .collect();
+    for button in &kind_buttons[1..] {
+        button.set_group(Some(&kind_buttons[0]));
+    }
+    let kinds = gtk::Box::builder()
+        .spacing(6)
+        .css_classes(["kinds"])
+        .build();
+    for button in &kind_buttons {
+        kinds.append(button);
+    }
+    let ok = button("OK");
+    ok.add_css_class("suggested-action");
+    Parts {
+        layout: RefCell::default(),
+        items: RefCell::default(),
+        bar: gtk::DrawingArea::builder()
+            .content_height(44)
+            .overflow(gtk::Overflow::Hidden)
+            .css_classes(["part-bar"])
+            .build(),
+        list: list("Partitions"),
+        note: text(""),
+        actions: gtk::Box::new(gtk::Orientation::Vertical, 8),
+        new: button("New partition"),
+        resize: button("Resize"),
+        delete: button("Delete"),
+        root: button("Install Adamite here"),
+        esp: button("Use for EFI"),
+        table: button("New partition table"),
+        undo: button("Undo all changes"),
+        card: gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .css_classes(["card", "join"])
+            .visible(false)
+            .build(),
+        card_title: text(""),
+        scale: gtk::Scale::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .draw_value(false)
+            .hexpand(true)
+            .build(),
+        size: gtk::Label::builder().width_chars(9).xalign(1.0).build(),
+        kinds,
+        kind_buttons,
+        ok,
+        cancel: button("Cancel"),
+        editing: Cell::default(),
+    }
+}
+
 struct Ui {
     window: adw::Window,
     stack: gtk::Stack,
@@ -238,8 +347,7 @@ struct Ui {
     space_note: gtk::Label,
     hows: RefCell<Vec<How>>,
     how: RefCell<Option<How>>,
-    /// Opens GNOME Disks, to change the partitions by hand.
-    edit_parts: gtk::Button,
+    parts: Parts,
     start_label: gtk::Label,
     /// Something is wrong that only another PC or USB stick fixes.
     blocked: Cell<bool>,
@@ -371,10 +479,7 @@ pub fn open() {
         space_note: text(""),
         hows: RefCell::default(),
         how: RefCell::default(),
-        edit_parts: gtk::Button::builder()
-            .label("Change partitions in GNOME Disks")
-            .halign(gtk::Align::Start)
-            .build(),
+        parts: parts(),
         start_label: gtk::Label::new(None),
         blocked: Cell::new(true),
         refuses_adamite: Cell::default(),
@@ -459,7 +564,7 @@ impl Ui {
         add(
             Page::Disk,
             &page(
-                "Everything on the disk you choose will be erased at the end.",
+                "Choose the disk for Adamite. Next, you choose whether it's erased.",
                 &disks,
             ),
         );
@@ -468,15 +573,15 @@ impl Ui {
         self.space_note.add_css_class("dim-label");
         space.append(&self.space_note);
         space.append(&scrolled(&self.space_list));
-        space.append(&self.edit_parts);
         add(
             Page::Space,
             &page(
-                "Install Adamite next to what's on the disk, or erase it all.",
+                "Install Adamite next to what's on the disk, erase it all, or change the partitions yourself.",
                 &space,
             ),
         );
 
+        add(Page::Partitions, &self.parts_page());
         add(Page::User, &self.user_page());
         add(Page::Confirm, &self.confirm_page());
 
@@ -855,15 +960,17 @@ impl Ui {
             #[strong]
             ui,
             move |list, _| {
-                let how = selected(list).and_then(|i| ui.hows.borrow().get(i).cloned());
+                let mut how = selected(list).and_then(|i| ui.hows.borrow().get(i).cloned());
+                // The changes made before stay, for the same disk.
+                if let Some(How::Manual(layout)) = &mut how
+                    && let Some(made) = ui.parts.layout.borrow().as_ref()
+                    && made.is_for(ui.disk.borrow().as_ref().unwrap())
+                {
+                    *layout = made.clone();
+                }
                 ui.how.replace(how);
                 ui.refresh_bar();
             }
-        ));
-        self.edit_parts.connect_clicked(glib::clone!(
-            #[strong]
-            ui,
-            move |_| ui.edit_partitions()
         ));
         self.space_list.connect_row_activated(glib::clone!(
             #[strong]
@@ -872,6 +979,7 @@ impl Ui {
                 ui.next.grab_focus();
             }
         ));
+        self.connect_parts();
         self.wifi_list.connect_row_selected(glib::clone!(
             #[strong]
             ui,
@@ -1089,6 +1197,8 @@ impl Ui {
     fn escape(self: &Rc<Self>) {
         if let Some(menu) = self.window.visible_dialog() {
             menu.close();
+        } else if self.parts.card.is_visible() {
+            self.close_card();
         } else if self.keys.reveals_child() {
             self.show_keys(false);
         } else if self.back.is_visible() {
@@ -1097,9 +1207,18 @@ impl Ui {
     }
 
     fn go_back(self: &Rc<Self>) {
-        if let Some(page) = self.page.get().step(-1) {
+        let page = match self.page.get() {
+            Page::Partitions => Some(Page::Space),
+            Page::User if self.is_manual() => Some(Page::Partitions),
+            page => page.step(-1),
+        };
+        if let Some(page) = page {
             self.go(page);
         }
+    }
+
+    fn is_manual(&self) -> bool {
+        matches!(*self.how.borrow(), Some(How::Manual(_)))
     }
 
     fn go_on(self: &Rc<Self>) {
@@ -1119,7 +1238,16 @@ impl Ui {
             glib::timeout_add_local_once(Duration::from_millis(60), move || show_middle(&entry));
             return;
         }
-        if let Some(page) = self.page.get().step(1) {
+        let page = match self.page.get() {
+            Page::Space if self.is_manual() => Some(Page::Partitions),
+            Page::Partitions => {
+                let layout = self.parts.layout.borrow().clone();
+                self.how.replace(layout.map(How::Manual));
+                Some(Page::User)
+            }
+            page => page.step(1),
+        };
+        if let Some(page) = page {
             self.go(page);
         }
     }
@@ -1198,15 +1326,22 @@ impl Ui {
             Page::Disk => self.look_for_disks(),
             Page::Network => self.look_for_networks(),
             Page::Space => self.look_for_room(),
+            Page::Partitions => self.open_parts(),
             _ => {}
         }
         // Otherwise GTK moves the focus to the first row of the next page's list, and selects it.
         GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
         self.stack.set_visible_child_name(&page.name());
         self.title.set_label(page.title());
+        // Partitioning by hand is part of choosing where to install.
+        let counted = if page == Page::Partitions {
+            Page::Space
+        } else {
+            page
+        };
         let step = Page::QUESTIONS
             .iter()
-            .position(|p| *p == page)
+            .position(|p| *p == counted)
             .filter(|i| *i > 0);
         let steps = Page::QUESTIONS.len() - 1;
         self.progress
@@ -1220,6 +1355,7 @@ impl Ui {
             Page::Disk => Some(&self.disk_list),
             Page::Network => Some(&self.wifi_list),
             Page::Space => Some(&self.space_list),
+            Page::Partitions => Some(&self.parts.list),
             _ => None,
         };
         let row = lists.and_then(|list| list.selected_row().or_else(|| list.row_at_index(0)));
@@ -1251,7 +1387,7 @@ impl Ui {
     /// Shows only the buttons that work on this page.
     fn refresh_bar(&self) {
         let page = self.page.get();
-        let question = page.step(0).is_some();
+        let question = page.step(0).is_some() || page == Page::Partitions;
         self.back.set_visible(question && page != Page::Welcome);
         self.next.set_visible(question && page != Page::Confirm);
         self.next.set_sensitive(match page {
@@ -1260,6 +1396,15 @@ impl Ui {
             Page::TimeZone => self.zones.item().is_some(),
             Page::Disk => self.disk.borrow().is_some(),
             Page::Space => self.how.borrow().is_some(),
+            Page::Partitions => {
+                !self.parts.card.is_visible()
+                    && self
+                        .parts
+                        .layout
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|l| l.check().is_ok())
+            }
             _ => true,
         });
         self.keyboard
@@ -1495,28 +1640,21 @@ impl Ui {
                     Err(_) => Vec::new(),
                 };
                 hows.push(How::Erase);
-                let own = if disk.parts.is_empty() {
-                    Ok(Vec::new())
-                } else {
-                    beside::own_choices(&disk)
-                };
-                for how in own.as_ref().map_or(&[][..], Vec::as_slice) {
-                    if !hows.contains(how) {
-                        hows.push(how.clone());
-                    }
-                }
-                match (&found, &own) {
-                    (Err(why), _) => ui
+                hows.push(How::Manual(Layout::new(&disk)));
+                match &found {
+                    Err(why) => ui
                         .space_note
                         .set_label(&format!("Adamite can't go next to what's there. {why}")),
-                    (_, Err(why)) => ui.space_note.set_label(why),
-                    _ => ui.space_note.set_visible(false),
+                    Ok(_) => ui.space_note.set_visible(false),
                 }
                 for how in &hows {
                     ui.space_list.append(&how_row(&disk, how));
                 }
                 let chosen = ui.how.borrow().clone();
-                let row = hows.iter().position(|h| Some(h) == chosen.as_ref());
+                let row = hows.iter().position(|h| match (h, chosen.as_ref()) {
+                    (How::Manual(_), Some(How::Manual(_))) => true,
+                    (h, chosen) => Some(h) == chosen,
+                });
                 ui.hows.replace(hows);
                 match row {
                     Some(i) => ui
@@ -1540,45 +1678,386 @@ impl Ui {
         ));
     }
 
-    /// Opens GNOME Disks on the chosen disk, and looks again once it's closed.
-    fn edit_partitions(self: &Rc<Self>) {
+    fn parts_page(&self) -> gtk::Widget {
+        let p = &self.parts;
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.append(&p.bar);
+        content.append(&scrolled(&p.list));
+        p.note.add_css_class("dim-label");
+        content.append(&p.note);
+        let row = |buttons: &[&gtk::Button]| {
+            let row = gtk::Box::builder().spacing(8).homogeneous(true).build();
+            for button in buttons {
+                row.append(*button);
+            }
+            row
+        };
+        p.actions
+            .append(&row(&[&p.new, &p.resize, &p.delete, &p.root]));
+        p.actions.append(&row(&[&p.esp, &p.table, &p.undo]));
+        content.append(&p.actions);
+        p.card_title.add_css_class("heading");
+        p.card.append(&p.card_title);
+        p.card.append(&p.kinds);
+        let sizes = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        sizes.append(&p.scale);
+        sizes.append(&p.size);
+        p.card.append(&sizes);
+        let buttons = gtk::Box::builder()
+            .spacing(8)
+            .halign(gtk::Align::End)
+            .build();
+        buttons.append(&p.cancel);
+        buttons.append(&p.ok);
+        p.card.append(&buttons);
+        content.append(&p.card);
+        page(
+            "Choose a partition or free space, then what to do with it. Nothing changes before you install.",
+            &content,
+        )
+    }
+
+    fn connect_parts(self: &Rc<Self>) {
+        let ui = self;
+        let p = &self.parts;
+        p.bar.set_draw_func(glib::clone!(
+            #[strong]
+            ui,
+            move |_, cr, width, height| ui.draw_bar(cr, f64::from(width), f64::from(height))
+        ));
+        p.list.connect_row_selected(glib::clone!(
+            #[strong]
+            ui,
+            move |_, _| ui.refresh_actions()
+        ));
+        // A on a row goes to what can be done with it.
+        p.list.connect_row_activated(glib::clone!(
+            #[strong]
+            ui,
+            move |_, _| {
+                let p = &ui.parts;
+                if let Some(button) = [&p.new, &p.resize, &p.root, &p.esp, &p.delete]
+                    .into_iter()
+                    .find(|b| b.is_sensitive())
+                {
+                    button.grab_focus();
+                }
+            }
+        ));
+        p.scale.connect_value_changed(glib::clone!(
+            #[strong]
+            ui,
+            move |scale| ui.parts.size.set_label(&size(scale.value() as u64 * MIB))
+        ));
+        // EFI partitions are small, Adamite's gets all the room there is.
+        for (button, to) in [(&p.kind_buttons[0], f64::MAX), (&p.kind_buttons[1], 1024.0)] {
+            button.connect_toggled(glib::clone!(
+                #[strong]
+                ui,
+                move |button| {
+                    if button.is_active() {
+                        let scale = &ui.parts.scale;
+                        scale.set_value(to.min(scale.adjustment().upper()));
+                    }
+                }
+            ));
+        }
+        let change = |button: &gtk::Button, change: fn(&mut Layout, usize)| {
+            button.connect_clicked(glib::clone!(
+                #[strong]
+                ui,
+                move |_| {
+                    let Some(Piece::Slot(i)) = ui.chosen_item() else {
+                        return;
+                    };
+                    if let Some(layout) = ui.parts.layout.borrow_mut().as_mut() {
+                        change(layout, i);
+                    }
+                    ui.refresh_parts();
+                }
+            ));
+        };
+        change(&p.delete, Layout::delete);
+        change(&p.root, |l, i| l.set_root(l.slots[i].start));
+        change(&p.esp, |l, i| l.set_esp(l.slots[i].start));
+        p.table.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| {
+                if let Some(layout) = ui.parts.layout.borrow_mut().as_mut() {
+                    layout.new_table();
+                }
+                ui.refresh_parts();
+            }
+        ));
+        p.undo.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| {
+                let disk = ui.disk.borrow().clone();
+                ui.parts.layout.replace(disk.as_ref().map(Layout::new));
+                ui.refresh_parts();
+            }
+        ));
+        p.new.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.start_create()
+        ));
+        p.resize.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.start_resize()
+        ));
+        p.cancel.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.close_card()
+        ));
+        p.ok.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.finish_card()
+        ));
+    }
+
+    /// A new layout for another disk. The changes for the same disk stay.
+    fn open_parts(self: &Rc<Self>) {
         let Some(disk) = self.disk.borrow().clone() else {
             return;
         };
-        let child = Command::new("gnome-disks")
-            .args(["--block-device", &disk.path()])
-            .spawn();
-        let mut child = match child {
-            Ok(child) => child,
-            Err(e) => {
-                self.space_note
-                    .set_label(&format!("GNOME Disks didn't open: {e}"));
-                self.space_note.set_visible(true);
-                return;
-            }
+        let p = &self.parts;
+        if !p.layout.borrow().as_ref().is_some_and(|l| l.is_for(&disk)) {
+            p.layout.replace(Some(Layout::new(&disk)));
+        }
+        p.card.set_visible(false);
+        p.actions.set_visible(true);
+        self.refresh_parts();
+    }
+
+    fn chosen_item(&self) -> Option<Piece> {
+        let i = selected(&self.parts.list)?;
+        self.parts.items.borrow().get(i).copied()
+    }
+
+    fn refresh_parts(self: &Rc<Self>) {
+        let p = &self.parts;
+        let Some(layout) = p.layout.borrow().clone() else {
+            return;
         };
-        self.edit_parts.set_sensitive(false);
-        self.space_note
-            .set_label("Change the partitions in GNOME Disks, then close it to come back here.");
-        self.space_note.set_visible(true);
+        let keep = selected(&p.list).unwrap_or(0);
+        let items = layout.items();
+        p.items.replace(items.clone());
+        p.list.remove_all();
+        for item in &items {
+            p.list.append(&part_row(&layout, item));
+        }
+        let keep = keep.min(items.len().saturating_sub(1));
+        p.list.select_row(p.list.row_at_index(keep as i32).as_ref());
+        p.note.set_label(match layout.check() {
+            Ok(()) => "Ready. Choose Next to go on.",
+            Err(why) => why,
+        });
+        self.refresh_actions();
+        self.refresh_bar();
+    }
+
+    fn refresh_actions(&self) {
+        let p = &self.parts;
+        let layout = p.layout.borrow();
+        let Some(layout) = layout.as_ref() else {
+            return;
+        };
+        let item = self.chosen_item();
+        let slot = match item {
+            Some(Piece::Slot(i)) => layout.slots.get(i),
+            _ => None,
+        };
+        p.new
+            .set_sensitive(matches!(item, Some(Piece::Free { .. })));
+        p.resize.set_sensitive(slot.is_some());
+        p.delete.set_sensitive(slot.is_some());
+        p.root
+            .set_sensitive(slot.is_some_and(|s| !layout.is_root(s)));
+        p.esp.set_sensitive(
+            slot.is_some_and(|s| layout.can_be_esp(s) && !layout.is_esp(s) && !layout.is_root(s)),
+        );
+        p.table
+            .set_sensitive(!(layout.new_table && layout.slots.is_empty()));
+        let disk = self.disk.borrow();
+        p.undo
+            .set_sensitive(disk.as_ref().is_some_and(|d| *layout != Layout::new(d)));
+        p.bar.queue_draw();
+    }
+
+    fn start_create(self: &Rc<Self>) {
+        let Some(Piece::Free { start, size: room }) = self.chosen_item() else {
+            return;
+        };
+        let (root, esp) = {
+            let layout = self.parts.layout.borrow();
+            let layout = layout.as_ref().unwrap();
+            (layout.root, layout.esp)
+        };
+        // Adamite's first, then an EFI partition, then whatever's wanted.
+        let kind = if root.is_none() && room >= MIN_SIZE {
+            0
+        } else if esp.is_none() {
+            1
+        } else {
+            3
+        };
+        self.open_card(Edit::Create(start), "New partition", MIN_PART, room, room);
+        self.parts.kind_buttons[kind].set_active(true);
+        // Toggling sets the size, but only if it changed.
+        if kind == 0 {
+            self.parts.scale.set_value(f64::MAX);
+        }
+    }
+
+    fn start_resize(self: &Rc<Self>) {
+        let Some(Piece::Slot(i)) = self.chosen_item() else {
+            return;
+        };
+        let (slot, max, part) = {
+            let layout = self.parts.layout.borrow();
+            let layout = layout.as_ref().unwrap();
+            let slot = layout.slots[i].clone();
+            let part = layout.part(&slot).cloned();
+            (slot, layout.max_size(i), part)
+        };
+        let title = |slot: &editor::Slot| {
+            slot.number.map_or("Resize the new partition".into(), |n| {
+                format!("Resize partition {n}")
+            })
+        };
+        // What's erased anyway can be any size.
+        let Some(part) = part.filter(|_| slot.format.is_none()) else {
+            self.open_card(Edit::Resize(i), &title(&slot), MIN_PART, max, slot.size);
+            return;
+        };
+        let disk = self.disk.borrow().clone().unwrap();
+        let partition = disk.partition(part.number);
+        self.parts.resize.set_sensitive(false);
+        self.parts
+            .note
+            .set_label("Looking at how small it can get…");
         let ui = self;
         glib::spawn_future_local(glib::clone!(
             #[strong]
             ui,
             async move {
-                let _ = wait(move || child.wait()).await;
-                ui.edit_parts.set_sensitive(true);
-                let disk = wait(move || disk.refreshed()).await;
-                let gone = disk.is_none();
-                ui.disk.replace(disk);
-                if gone {
-                    // Something on it is in use now, or it was unplugged.
-                    ui.go(Page::Disk);
-                } else if ui.page.get() == Page::Space {
-                    ui.look_for_room();
+                let fstype = part.fstype.clone();
+                let min = wait(move || editor::min_size(&partition, &fstype)).await;
+                ui.refresh_actions();
+                match min {
+                    Ok(min) => {
+                        ui.parts
+                            .note
+                            .set_label(&format!("It can get as small as {}.", size(min)));
+                        ui.open_card(
+                            Edit::Resize(i),
+                            &title(&slot),
+                            min.min(slot.size),
+                            max,
+                            slot.size,
+                        );
+                    }
+                    Err(why) => ui.parts.note.set_label(&format!(
+                        "Partition {} can't be resized. {why}",
+                        part.number
+                    )),
                 }
             }
         ));
+    }
+
+    fn open_card(&self, edit: Edit, title: &str, min: u64, max: u64, now: u64) {
+        let p = &self.parts;
+        p.editing.set(Some(edit));
+        p.card_title.set_label(title);
+        p.kinds.set_visible(matches!(edit, Edit::Create(_)));
+        let (min, max) = ((min / MIB) as f64, (max / MIB) as f64);
+        let step = ((max - min) / 100.0).max(64.0).round();
+        p.scale.set_adjustment(&gtk::Adjustment::new(
+            (now / MIB) as f64,
+            min,
+            max,
+            step,
+            step * 10.0,
+            0.0,
+        ));
+        p.size.set_label(&size(p.scale.value() as u64 * MIB));
+        p.actions.set_visible(false);
+        p.card.set_visible(true);
+        self.refresh_bar();
+        p.scale.grab_focus();
+    }
+
+    fn close_card(&self) {
+        let p = &self.parts;
+        p.editing.set(None);
+        p.card.set_visible(false);
+        p.actions.set_visible(true);
+        self.refresh_bar();
+        p.list.selected_row().inspect(|row| {
+            row.grab_focus();
+        });
+    }
+
+    fn finish_card(self: &Rc<Self>) {
+        let p = &self.parts;
+        let bytes = p.scale.value() as u64 * MIB;
+        if let Some(layout) = p.layout.borrow_mut().as_mut() {
+            match p.editing.get() {
+                Some(Edit::Create(start)) => {
+                    let kind = p
+                        .kind_buttons
+                        .iter()
+                        .position(|b| b.is_active())
+                        .unwrap_or(0);
+                    let (_, fs, esp) = KINDS[kind];
+                    layout.create(start, bytes, fs, esp);
+                }
+                Some(Edit::Resize(i)) => layout.resize(i, bytes),
+                None => {}
+            }
+        }
+        self.close_card();
+        self.refresh_parts();
+    }
+
+    /// The disk from left to right, in the colors of the list.
+    fn draw_bar(&self, cr: &gtk::cairo::Context, width: f64, height: f64) {
+        let p = &self.parts;
+        let layout = p.layout.borrow();
+        let (Some(layout), Some(disk)) = (layout.as_ref(), self.disk.borrow().clone()) else {
+            return;
+        };
+        let chosen = selected(&p.list);
+        let total = disk.size as f64;
+        let mut after = 0.0;
+        for (n, item) in p.items.borrow().iter().enumerate() {
+            let (start, bytes) = match *item {
+                Piece::Free { start, size } => (start, size),
+                Piece::Slot(i) => (layout.slots[i].start, layout.slots[i].size),
+            };
+            let (r, g, b, a) = color(layout, item).1;
+            // A thin partition pushes the next one along, instead of being covered by it.
+            let x = (start as f64 / total * width).floor().max(after);
+            // Or an EFI partition of 100 MB would be too thin to see.
+            let w = (bytes as f64 / total * width).max(8.0);
+            after = x + w;
+            cr.set_source_rgba(r, g, b, a);
+            cr.rectangle(x + 1.0, 0.0, w - 2.0, height);
+            let _ = cr.fill();
+            if chosen == Some(n) {
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.set_line_width(3.0);
+                cr.rectangle(x + 2.5, 1.5, w - 5.0, height - 3.0);
+                let _ = cr.stroke();
+            }
+        }
     }
 
     fn look_for_disks(self: &Rc<Self>) {
@@ -1716,9 +2195,16 @@ impl Ui {
             Some((
                 "How",
                 match &*self.how.borrow() {
-                    Some(how @ (How::Beside(_) | How::Partition { .. })) => {
-                        let (title, about) = how_words(disk.as_ref(), how);
+                    Some(How::Beside(way)) => {
+                        let (title, about) = beside_words(disk.as_ref(), way);
                         format!("{title}. {about}")
+                    }
+                    Some(How::Manual(layout)) => {
+                        let mut words = "Partitioned by hand:".to_owned();
+                        for change in layout.describe() {
+                            words.push_str(&format!("\n• {change}"));
+                        }
+                        words
                     }
                     _ => "Erase the whole disk".into(),
                 },
@@ -1775,9 +2261,9 @@ impl Ui {
                  they can be lost. Windows checks its disk once when it starts next, which is normal."
             }
             (Some(How::Beside(_)), _) => "Nothing else on this disk changes.",
-            (Some(How::Partition { .. }), _) => {
-                "Everything on this partition will be erased. There's no way back. Nothing else on the \
-                 disk changes."
+            (Some(How::Manual(_)), _) => {
+                "The partitions change as listed below. What's on a partition that's deleted or erased is \
+                 lost. Back up your files first: if the power goes off meanwhile, more can be lost."
             }
             (_, Some(disk)) if disk.windows => {
                 "Windows and everything else on this disk will be erased. There's no way back."
@@ -1789,7 +2275,7 @@ impl Ui {
                 shrink: Some(_), ..
             })) => "Hold to make Windows smaller and install",
             Some(How::Beside(_)) => "Hold to install",
-            Some(How::Partition { .. }) => "Hold to erase the partition and install",
+            Some(How::Manual(_)) => "Hold to change the partitions and install",
             _ => "Hold to erase the disk and install",
         });
         let mut warnings = vec![erased];
@@ -1814,13 +2300,13 @@ impl Ui {
         };
         let copying = match &how {
             How::Erase => "Erasing the disk and copying Adamite",
-            How::Beside(_) | How::Partition { .. } => "Copying Adamite",
+            How::Beside(_) | How::Manual(_) => "Copying Adamite",
         };
         let making_room = match &how {
             How::Beside(Beside {
                 shrink: Some(_), ..
             }) => "Making Windows smaller",
-            How::Partition { .. } => "Erasing the partition",
+            How::Manual(_) => "Changing the partitions",
             _ => "Making room for Adamite",
         };
         let choices = Choices {
@@ -1888,9 +2374,7 @@ impl Ui {
     fn show_failure(self: &Rc<Self>, failure: &Failure) {
         let disk = if failure.disk_changed {
             match &*self.how.borrow() {
-                Some(How::Beside(_) | How::Partition { .. }) => {
-                    "The disk has already been changed."
-                }
+                Some(How::Beside(_) | How::Manual(_)) => "The disk has already been changed.",
                 _ => "The disk has already been erased.",
             }
         } else {
@@ -2016,6 +2500,18 @@ impl Ui {
     fn move_focus(&self, direction: DirectionType) {
         self.window.set_focus_visible(true);
         let here = GtkWindowExt::focus(&self.window);
+        // Left and right change a slider's value, as the arrow keys do.
+        if let Some(scale) = here.clone().and_then(|w| w.downcast::<gtk::Scale>().ok())
+            && let by @ (-1 | 1) = match direction {
+                DirectionType::Left => -1,
+                DirectionType::Right => 1,
+                _ => 0,
+            }
+        {
+            let step = scale.adjustment().step_increment();
+            scale.set_value(scale.value() + f64::from(by) * step);
+            return;
+        }
         // In a list, up and down also select, as the arrow keys do. At its ends they leave it.
         if let Some(row) = here.and_then(|w| w.downcast::<gtk::ListBoxRow>().ok())
             && let Some(list) = row.parent().and_downcast::<gtk::ListBox>()
@@ -2169,16 +2665,6 @@ fn text_row(name: &str) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&label).build()
 }
 
-/// The size as shops print it.
-fn size(bytes: u64) -> String {
-    let gb = bytes as f64 / 1e9;
-    if gb >= 1000.0 {
-        format!("{:.1} TB", gb / 1000.0)
-    } else {
-        format!("{gb:.0} GB")
-    }
-}
-
 /// A disk in one line. The end of the serial number tells two equal ones apart.
 fn describe(disk: &Disk) -> String {
     let model = if disk.model.is_empty() {
@@ -2246,42 +2732,15 @@ fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
     }
 }
 
-/// Any way but erasing the whole disk, in a heading and a line.
-fn how_words(disk: Option<&Disk>, how: &How) -> (String, String) {
-    match how {
-        How::Beside(way) => beside_words(disk, way),
-        How::Partition { number, .. } => {
-            let part = disk.and_then(|d| d.parts.iter().find(|p| p.number == *number));
-            let name = part
-                .map(|p| {
-                    if p.label.is_empty() {
-                        p.kind.clone()
-                    } else {
-                        p.label.clone()
-                    }
-                })
-                .filter(|n| !n.is_empty())
-                .map_or(String::new(), |n| format!(": {n}"));
-            let what = part.map_or(String::new(), |p| {
-                let fs = if p.fstype.is_empty() {
-                    "Empty"
-                } else {
-                    &p.fstype
-                };
-                format!("{fs}, {}. ", size(p.size))
-            });
-            (
-                format!("Partition {number}{name}"),
-                format!("{what}Erase it and put Adamite there."),
-            )
-        }
-        How::Erase => (String::new(), String::new()),
-    }
-}
-
 fn how_row(disk: &Disk, how: &How) -> gtk::ListBoxRow {
     let (title, about) = match how {
-        How::Beside(_) | How::Partition { .. } => how_words(Some(disk), how),
+        How::Beside(way) => beside_words(Some(disk), way),
+        How::Manual(_) => (
+            "Change the partitions yourself".into(),
+            "Delete, make and resize partitions, and choose where Adamite goes. Nothing changes before \
+             you install."
+                .into(),
+        ),
         How::Erase => (
             "Erase the whole disk".into(),
             if disk.windows {
@@ -2309,6 +2768,94 @@ fn how_row(disk: &Disk, how: &How) -> gtk::ListBoxRow {
         .build();
     both.append(&name);
     both.append(&about);
+    gtk::ListBoxRow::builder().child(&both).build()
+}
+
+/// A class for the list, and the same color for the bar.
+fn color(layout: &Layout, item: &Piece) -> (&'static str, (f64, f64, f64, f64)) {
+    let Piece::Slot(i) = item else {
+        return ("free", (1.0, 1.0, 1.0, 0.08));
+    };
+    let slot = &layout.slots[*i];
+    if layout.is_root(slot) {
+        return ("adamite", (0.25, 0.88, 0.82, 1.0));
+    }
+    if layout.is_esp(slot) {
+        return ("efi", (0.9, 0.65, 0.2, 1.0));
+    }
+    match layout.fstype(slot).as_str() {
+        "ntfs" | "NTFS" => ("ntfs", (0.33, 0.52, 0.86, 1.0)),
+        "btrfs" | "ext4" | "xfs" => ("linux", (0.5, 0.72, 0.38, 1.0)),
+        _ => ("other", (0.55, 0.55, 0.6, 1.0)),
+    }
+}
+
+fn part_row(layout: &Layout, item: &Piece) -> gtk::ListBoxRow {
+    let (title, about) = match *item {
+        Piece::Free { size: bytes, .. } => ("Free space".to_owned(), size(bytes)),
+        Piece::Slot(i) => {
+            let slot = &layout.slots[i];
+            let part = layout.part(slot);
+            let name = part
+                .map(|p| {
+                    if p.label.is_empty() {
+                        &p.kind
+                    } else {
+                        &p.label
+                    }
+                })
+                .filter(|n| !n.is_empty())
+                .map_or(String::new(), |n| format!(": {n}"));
+            let title = match slot.number {
+                Some(n) => format!("Partition {n}{name}"),
+                None => "New partition".into(),
+            };
+            let fstype = layout.fstype(slot);
+            let mut about = vec![
+                if fstype.is_empty() {
+                    "No filesystem".into()
+                } else {
+                    fstype
+                },
+                size(slot.size),
+            ];
+            if let Some(was) = part.map(|p| p.size).filter(|was| *was != slot.size) {
+                about.push(format!("was {}", size(was)));
+            }
+            if layout.is_root(slot) {
+                about.push("Adamite goes here".into());
+            } else if layout.is_esp(slot) {
+                about.push("EFI".into());
+            }
+            if slot.number.is_some() && slot.format.is_some() {
+                about.push("Will be erased".into());
+            }
+            (title, about.join(" · "))
+        }
+    };
+    let swatch = gtk::Box::builder()
+        .width_request(14)
+        .height_request(14)
+        .valign(gtk::Align::Center)
+        .css_classes(["swatch", color(layout, item).0])
+        .build();
+    let name = text(&title);
+    name.add_css_class("heading");
+    let about = text(&about);
+    about.add_css_class("dim-label");
+    let words = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .build();
+    words.append(&name);
+    words.append(&about);
+    let both = gtk::Box::builder()
+        .spacing(12)
+        .css_classes(["disk"])
+        .build();
+    both.append(&swatch);
+    both.append(&words);
     gtk::ListBoxRow::builder().child(&both).build()
 }
 

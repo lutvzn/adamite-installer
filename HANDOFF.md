@@ -77,9 +77,14 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
    `sfdisk` make room, Adamite gets a btrfs partition and `bootc install to-filesystem`, the EFI partition is
    shared, and `/boot/grub2/custom.cfg` adds a Windows entry and shows GRUB's menu for 5 seconds. The old
    partition table is in the log (`sfdisk --dump`).
-   Below those, each partition of 32 GB or more (not EFI or Microsoft reserved) and each free space can be
-   chosen yourself: a partition is wiped and formatted, then installed to like the above. A button opens
-   GNOME Disks on the disk to change partitions by hand, and the list is read again when it closes.
+   The last row, "Change the partitions yourself", opens **Partitions** (counted as the same step): a bar
+   of the disk, a list of partitions and free space, and New partition, Resize, Delete, Install Adamite
+   here, Use for EFI, New partition table and Undo all changes. `src/editor.rs` only plans: nothing is
+   written before installing, and the last page lists every change. Partitions only grow or shrink at
+   their end. NTFS, ext4 and btrfs can be resized, down to what they use plus 1 GB. Adamite's partition
+   is always formatted btrfs, and the EFI partition has to be FAT. When installing, the changes are made
+   in the order deletes, shrinks, grows, type changes, new partitions, formatting, with `sfdisk`,
+   `ntfsresize`, `resize2fs` and `btrfs filesystem resize`; then it's installed like next to Windows.
 6. **User:** full name, username and password. The username is suggested from the full name. The password
    is typed twice and can be shown. Both IDs are 1000, unless a box is ticked that shows them. Then they can
    be any number from 1000 to 60000, which is the range `/etc/login.defs` gives people. The image uses none of those (checked). The user can use `sudo` (group `wheel`), and root is locked.

@@ -3,6 +3,7 @@
 use crate::{
     beside::{self, Beside, MIB},
     disk::Disk,
+    editor::{Layout, Op},
     user::User,
 };
 use std::{
@@ -41,11 +42,8 @@ pub enum How {
     Erase,
     /// Next to what's there, mostly Windows.
     Beside(Beside),
-    /// Into a partition that's erased, with the EFI partition that's on the disk already.
-    Partition {
-        number: u32,
-        esp: u32,
-    },
+    /// Partitioned by hand.
+    Manual(Layout),
 }
 
 /// Where the installed Adamite comes from.
@@ -97,6 +95,7 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
                         "Windows couldn't be made smaller. Windows should still start, but check that it \
                          does before trying again. ({details})"
                     ),
+                    How::Manual(_) => format!("The partitions couldn't be changed. ({details})"),
                     _ => format!("Adamite's partition couldn't be made. ({details})"),
                 },
                 Step::Copying => match choices.source {
@@ -147,9 +146,24 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         );
     }
 
-    if let How::Beside(way) = &choices.how
-        && let Some((number, size)) = way.shrink
-    {
+    let shrinks: Vec<(u32, u64)> = match &choices.how {
+        How::Beside(way) => way.shrink.into_iter().collect(),
+        How::Manual(layout) => layout
+            .ops()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Resize {
+                    number,
+                    size,
+                    fstype: Some(fs),
+                    ..
+                } if fs == "ntfs" => Some((number, size)),
+                _ => None,
+            })
+            .collect(),
+        How::Erase => Vec::new(),
+    };
+    for (number, size) in shrinks {
         // Before anything is written, so that a Windows that didn't shut down fully changes nothing.
         let part = choices.disk.partition(number);
         let size = size.to_string();
@@ -179,29 +193,21 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
             command("mount", &[&choices.disk.partition(3), TARGET], None)?;
         }
-        How::Beside(_) | How::Partition { .. } => {
+        How::Beside(_) | How::Manual(_) => {
             on_step(Step::MakingRoom);
             let (part, esp) = match &choices.how {
-                How::Beside(way) => (make_room(&choices.disk, way)?, way.esp),
-                How::Partition { number, esp } => {
-                    let part = choices.disk.partition(*number);
-                    // In the log, so it's clear afterwards what was there.
-                    command("lsblk", &["--fs", &part], None)?;
-                    command("wipefs", &["--all", &part], None)?;
-                    command(
-                        "mkfs.btrfs",
-                        &["--force", "--label", "adamite", &part],
-                        None,
-                    )?;
-                    (part, *esp)
-                }
+                How::Beside(way) => (
+                    make_room(&choices.disk, way)?,
+                    choices.disk.partition(way.esp),
+                ),
+                How::Manual(layout) => apply(&choices.disk, layout)?,
                 How::Erase => unreachable!(),
             };
             on_step(Step::Copying);
             command("mount", &[&part, TARGET], None)?;
             let efi = format!("{TARGET}/boot/efi");
             fs::create_dir_all(&efi).map_err(|e| format!("{efi}: {e}"))?;
-            command("mount", &[&choices.disk.partition(esp), &efi], None)?;
+            command("mount", &[&esp, &efi], None)?;
             let windows = Path::new(&efi)
                 .join("EFI/Microsoft/Boot/bootmgfw.efi")
                 .is_file();
@@ -291,7 +297,163 @@ fn make_room(disk: &Disk, way: &Beside) -> Result<String, String> {
     Ok(part)
 }
 
-const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+use crate::editor::LINUX;
+
+/// Changes the partitions as planned, and returns Adamite's partition and the EFI partition.
+fn apply(disk: &Disk, layout: &Layout) -> Result<(String, String), String> {
+    let path = disk.path();
+    // In the log, so the old partition table can be put back by hand.
+    command("sfdisk", &["--dump", &path], None)?;
+    let reread = || -> Result<(), String> {
+        command("partx", &["--update", &path], None)?;
+        command("udevadm", &["settle"], None)
+    };
+    let dir = "/run/adamite-resize";
+    let btrfs_resize = |part: &str, to: &str| -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+        command("mount", &[part, dir], None)?;
+        let done = command("btrfs", &["filesystem", "resize", to, dir], None);
+        command("umount", &[dir], None)?;
+        done
+    };
+    // The partition is found by where it starts, because new ones get numbers only when they're made.
+    let mut found: Vec<(u64, String)> = Vec::new();
+    let mut creates = String::new();
+    for op in layout.ops() {
+        match op {
+            Op::NewTable => command("wipefs", &["--all", &path], None)?,
+            Op::Delete(number) => {
+                command(
+                    "sfdisk",
+                    &["--no-reread", "--delete", &path, &number.to_string()],
+                    None,
+                )?;
+                reread()?;
+            }
+            Op::Resize {
+                number,
+                size,
+                fstype,
+                grow,
+            } => {
+                let part = disk.partition(number);
+                let line = format!(", {}MiB\n", size / MIB);
+                let table = || {
+                    command(
+                        "sfdisk",
+                        &["--no-reread", "-N", &number.to_string(), &path],
+                        Some(&line),
+                    )?;
+                    reread()
+                };
+                let bytes = size.to_string();
+                let kib = format!("{}K", size / 1024);
+                match (fstype.as_deref(), grow) {
+                    (None | Some(""), _) => table()?,
+                    (Some("ntfs"), false) => {
+                        command(
+                            "ntfsresize",
+                            &["--no-progress-bar", "--size", &bytes, &part],
+                            Some("y\n"),
+                        )?;
+                        table()?;
+                    }
+                    (Some("ntfs"), true) => {
+                        table()?;
+                        command("ntfsresize", &["--no-progress-bar", &part], Some("y\n"))?;
+                    }
+                    (Some("ext4"), false) => {
+                        command("e2fsck", &["-f", "-y", &part], None)?;
+                        command("resize2fs", &[&part, &kib], None)?;
+                        table()?;
+                    }
+                    (Some("ext4"), true) => {
+                        table()?;
+                        command("e2fsck", &["-f", "-y", &part], None)?;
+                        command("resize2fs", &[&part], None)?;
+                    }
+                    (Some("btrfs"), false) => {
+                        btrfs_resize(&part, &bytes)?;
+                        table()?;
+                    }
+                    (Some("btrfs"), true) => {
+                        table()?;
+                        btrfs_resize(&part, "max")?;
+                    }
+                    (Some(other), _) => {
+                        return Err(format!("{other} partitions can't be resized."));
+                    }
+                }
+            }
+            Op::SetType { number, kind } => {
+                command(
+                    "sfdisk",
+                    &[
+                        "--no-reread",
+                        "--part-type",
+                        &path,
+                        &number.to_string(),
+                        kind,
+                    ],
+                    None,
+                )?;
+                reread()?;
+            }
+            Op::Create { start, size, kind } => creates.push_str(&format!(
+                "start={}MiB, size={}MiB, type={kind}\n",
+                start / MIB,
+                size / MIB
+            )),
+            Op::Format { start, fs, root } => {
+                if !creates.is_empty() {
+                    let mut args = vec!["--no-reread", "--append"];
+                    if layout.new_table {
+                        creates.insert_str(0, "label: gpt\n");
+                        args = vec!["--no-reread", "--wipe", "always"];
+                    }
+                    args.push(&path);
+                    command("sfdisk", &args, Some(&creates))?;
+                    creates.clear();
+                    reread()?;
+                }
+                if found.is_empty() {
+                    let now = disk.refreshed().ok_or("The disk isn't there any more.")?;
+                    found = now
+                        .parts
+                        .iter()
+                        .map(|p| (p.start, disk.partition(p.number)))
+                        .collect();
+                }
+                let part = &found
+                    .iter()
+                    .find(|(at, _)| *at == start)
+                    .ok_or("A new partition isn't there.")?
+                    .1;
+                command("wipefs", &["--all", part], None)?;
+                let (program, options) = fs.mkfs();
+                let mut args = options.to_vec();
+                if root {
+                    args.extend(["--label", "adamite"]);
+                }
+                args.push(part);
+                command(program, &args, None)?;
+            }
+        }
+    }
+    let part_at = |start: Option<u64>| -> Result<String, String> {
+        let start = start.ok_or("Adamite's or the EFI partition wasn't chosen.")?;
+        if let Some((_, part)) = found.iter().find(|(at, _)| *at == start) {
+            return Ok(part.clone());
+        }
+        let now = disk.refreshed().ok_or("The disk isn't there any more.")?;
+        now.parts
+            .iter()
+            .find(|p| p.start == start)
+            .map(|p| disk.partition(p.number))
+            .ok_or_else(|| "A partition isn't where it should be.".into())
+    };
+    Ok((part_at(layout.root)?, part_at(layout.esp)?))
+}
 
 /// In GRUB's menu, which shows for 5 seconds instead of staying hidden.
 const WINDOWS_ENTRY: &str = "set timeout_style=menu

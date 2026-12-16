@@ -6,7 +6,7 @@ set -e
 system=/run/adamite-target/ostree/deploy/default
 case ${0##*/} in
 setup)
-    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online nmcli ntfsresize sfdisk mkfs.btrfs udevadm wipefs gnome-disks; do
+    for name in lsblk bootc mount umount chroot mokutil systemctl systemd-inhibit nm-online nmcli ntfsresize sfdisk mkfs.btrfs udevadm wipefs partx e2fsck resize2fs dumpe2fs btrfs mkfs.vfat mkfs.ext4 mkfs.ntfs; do
         ln -sf /w/pretend.sh "/usr/local/bin/$name"
     done
     # So that installing from the USB stick is offered too.
@@ -23,9 +23,12 @@ lsblk)
     part="$(p 1 2048 104857600 vfat 'EFI System'),$(p 2 206848 16777216 '' 'Microsoft reserved')"
     part="$part,$(p 3 239616 510909988864 ntfs 'Microsoft basic data' Windows)"
     part="$part,$(p 4 998115328 1073741824 ntfs 'Windows recovery environment')"
-    if [ -e /run/pretend-beside ]; then
-        part="$part,$(p 5 $(( $(cat /run/pretend-beside) * 2048 )) 1 btrfs 'Linux filesystem')"
-    fi
+    # The partitions sfdisk made, by where they start in MiB.
+    n=5
+    for start in $(cat /run/pretend-new 2>/dev/null); do
+        part="$part,$(p $n $((start * 2048)) 1 btrfs 'Linux filesystem')"
+        n=$((n + 1))
+    done
     printf '{"blockdevices":['
     if [ "$PRETEND" != none ]; then
         disk nvme0n1 512110190592 'SAMSUNG MZVL8512HELU-00BTW' S7B2NX0W512345 nvme 1 "$part"
@@ -65,13 +68,10 @@ ntfsresize)
     echo 'You might resize at 150000000000 bytes or 150000 MB (freeing 360000 MB).'
     ;;
 sfdisk)
-    # Remembers where Adamite's partition starts, so lsblk shows it.
-    case $* in *--append*) sed -n 's/^start=\([0-9]*\)MiB.*/\1/p' >/run/pretend-beside ;; *) cat >/dev/null ;; esac
+    # Remembers where new partitions start, so lsblk shows them.
+    case $* in *--append* | *--wipe*) sed -n 's/^start=\([0-9]*\)MiB.*/\1/p' >>/run/pretend-new ;; *) cat >/dev/null 2>&1 || true ;; esac
     ;;
-mkfs.btrfs | udevadm | wipefs) ;;
-gnome-disks)
-    sleep 3
-    ;;
+mkfs.btrfs | udevadm | wipefs | partx | e2fsck | resize2fs | dumpe2fs | btrfs | mkfs.vfat | mkfs.ext4 | mkfs.ntfs) ;;
 nmcli)
     # PRETEND_WIFI=wrong refuses every password.
     case $* in
