@@ -2,7 +2,7 @@
 //!   install                                              lists the disks
 //!   install SERIAL USERNAME FULL_NAME LAYOUT TIME_ZONE   installs, and reads the password from its input.
 //!   It installs from the USB stick where it can, and downloads otherwise. BESIDE=1 installs next to
-//!   what's on the disk, in the most room there is. MANUAL=1 shrinks Windows as far as it goes, deletes
+//!   what's on the disk, in the most room there is, and BESIDE=Ubuntu next to Ubuntu. MANUAL=1 shrinks Windows as far as it goes, deletes
 //!   its recovery partition, and makes a 2 GB ext4 partition and Adamite's. MANUAL=new starts with an
 //!   empty partition table, and makes an EFI partition and Adamite's.
 
@@ -47,9 +47,20 @@ fn main() {
         how: match env::var_os("BESIDE") {
             _ if env::var_os("MANUAL").is_some() => How::Manual(manual(&disk)),
             Some(_) => {
-                let max = beside::room(&disk, |n| beside::ntfs_min(&disk.partition(n)))
-                    .unwrap_or_else(|why| panic!("{why}"));
-                How::Beside(max)
+                let ways = beside::rooms(
+                    &disk,
+                    |p| editor::min_size(&disk.partition(p.number), &p.fstype),
+                    |p| beside::os_name(&disk.partition(p.number), &p.fstype),
+                )
+                .unwrap_or_else(|why| panic!("{why}"));
+                // BESIDE=Ubuntu goes next to the system with Ubuntu in its name.
+                let wanted = env::var("BESIDE").unwrap_or_default();
+                let way = ways
+                    .iter()
+                    .find(|w| w.next_to.as_deref().is_some_and(|n| n.contains(&wanted)))
+                    .unwrap_or(&ways[0]);
+                println!("next to {:?}", way.next_to);
+                How::Beside(way.clone())
             }
             None => How::Erase,
         },

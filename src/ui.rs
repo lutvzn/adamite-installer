@@ -628,8 +628,8 @@ impl Ui {
             .vexpand(true)
             .build();
         done.append(&text(
-            "Press Restart, and take out the USB stick as soon as the screen turns black. Next to Windows, \
-             choose Windows or Adamite in the menu that shows when the device starts.",
+            "Press Restart, and take out the USB stick as soon as the screen turns black. Next to another \
+             system, choose it or Adamite in the menu that shows when the device starts.",
         ));
         self.restart.connect_clicked(|_| systemctl("reboot"));
         done.append(&self.restart);
@@ -1667,9 +1667,13 @@ impl Ui {
                 let looked = disk.clone();
                 let found = wait(move || {
                     if looked.parts.is_empty() {
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
-                    beside::room(&looked, |n| beside::ntfs_min(&looked.partition(n))).map(Some)
+                    beside::rooms(
+                        &looked,
+                        |p| editor::min_size(&looked.partition(p.number), &p.fstype),
+                        |p| beside::os_name(&looked.partition(p.number), &p.fstype),
+                    )
                 })
                 .await;
                 // Someone went back and chose another disk meanwhile.
@@ -1677,8 +1681,8 @@ impl Ui {
                     return;
                 }
                 let mut hows: Vec<How> = match &found {
-                    Ok(Some(max)) => vec![How::Beside(max.clone())],
-                    _ => Vec::new(),
+                    Ok(ways) => ways.iter().cloned().map(How::Beside).collect(),
+                    Err(_) => Vec::new(),
                 };
                 hows.push(How::Erase);
                 hows.push(How::Manual(Layout::new(&disk)));
@@ -1695,7 +1699,9 @@ impl Ui {
                 let row = hows.iter().position(|h| match (h, chosen.as_ref()) {
                     (How::Manual(_), Some(How::Manual(_))) => true,
                     // The chosen one was made smaller with the slider.
-                    (How::Beside(_), Some(How::Beside(_))) => true,
+                    (How::Beside(a), Some(How::Beside(b))) => {
+                        a.shrink.map(|s| s.0) == b.shrink.map(|s| s.0)
+                    }
                     (h, chosen) => Some(h) == chosen,
                 });
                 ui.hows.replace(hows);
@@ -1785,8 +1791,9 @@ impl Ui {
             Some((number, _)) => {
                 let windows = disk.parts.iter().find(|p| p.number == number);
                 let keeps = way.shrink.map(|s| s.1).or(windows.map(|w| w.size));
+                let name = way.next_to.as_deref().unwrap_or("Windows");
                 self.room_left.set_label(&format!(
-                    "Windows keeps {}",
+                    "{name} keeps {}",
                     keeps.map_or(String::new(), size)
                 ));
                 self.room_right.set_label(&adamite);
@@ -2408,16 +2415,26 @@ impl Ui {
             self.summary.attach(&value, 1, i as i32, 1, 1);
         }
         let how = self.how.borrow().clone();
-        let erased = match (&how, disk.as_ref()) {
-            (
-                Some(How::Beside(Beside {
+        let smaller = match &how {
+            Some(How::Beside(
+                way @ Beside {
                     shrink: Some(_), ..
-                })),
-                _,
-            ) => {
-                "Windows will be made smaller. Back up your files first: if the power goes off meanwhile, \
-                 they can be lost. Windows checks its disk once when it starts next, which is normal."
+                },
+            )) => way.next_to.clone().or(Some("Windows".into())),
+            _ => None,
+        };
+        let shrinking = smaller.as_deref().map(|name| {
+            let mut words = format!(
+                "{name} will be made smaller. Back up your files first: if the power goes off meanwhile, \
+                 they can be lost."
+            );
+            if name == "Windows" {
+                words.push_str(" Windows checks its disk once when it starts next, which is normal.");
             }
+            words
+        });
+        let erased = match (&how, disk.as_ref()) {
+            _ if shrinking.is_some() => shrinking.as_deref().unwrap(),
             (Some(How::Beside(_)), _) => "Nothing else on this disk changes.",
             (Some(How::Manual(_)), _) => {
                 "The partitions change as listed below. What's on a partition that's deleted or erased is \
@@ -2428,10 +2445,9 @@ impl Ui {
             }
             _ => "Everything on this disk will be erased. There's no way back.",
         };
+        let make_smaller = smaller.map(|name| format!("Hold to make {name} smaller and install"));
         self.start_label.set_label(match &how {
-            Some(How::Beside(Beside {
-                shrink: Some(_), ..
-            })) => "Hold to make Windows smaller and install",
+            _ if make_smaller.is_some() => make_smaller.as_deref().unwrap(),
             Some(How::Beside(_)) => "Hold to install",
             Some(How::Manual(_)) => "Hold to change the partitions and install",
             _ => "Hold to erase the disk and install",
@@ -2461,11 +2477,16 @@ impl Ui {
             How::Beside(_) | How::Manual(_) => "Copying Adamite",
         };
         let making_room = match &how {
-            How::Beside(Beside {
-                shrink: Some(_), ..
-            }) => "Making Windows smaller",
-            How::Manual(_) => "Changing the partitions",
-            _ => "Making room for Adamite",
+            How::Beside(
+                way @ Beside {
+                    shrink: Some(_), ..
+                },
+            ) => format!(
+                "Making {} smaller",
+                way.next_to.as_deref().unwrap_or("Windows")
+            ),
+            How::Manual(_) => "Changing the partitions".into(),
+            _ => "Making room for Adamite".into(),
         };
         let choices = Choices {
             disk,
@@ -2495,7 +2516,7 @@ impl Ui {
                     ui.moving.pulse();
                     let words = [
                         "Checking the disk",
-                        making_room,
+                        making_room.as_str(),
                         copying,
                         "Setting up your user",
                         "Finishing",
@@ -2874,11 +2895,12 @@ fn disk_row(disk: &Disk) -> gtk::ListBoxRow {
 /// A way to install, in a heading and a line, and for the summary.
 /// The way with the most room, in the list of ways to install.
 fn room_words(way: &Beside) -> (String, String) {
+    let name = way.next_to.as_deref().unwrap_or("Windows");
     match way.shrink {
         Some(_) => (
-            "Next to Windows".into(),
+            format!("Next to {name}"),
             format!(
-                "Windows gets smaller, and you choose how much room Adamite gets: up to {}.",
+                "{name} gets smaller, and you choose how much room Adamite gets: up to {}.",
                 size(way.size)
             ),
         ),
@@ -2899,9 +2921,10 @@ fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
             let was = disk
                 .and_then(|d| d.parts.iter().find(|p| p.number == number))
                 .map_or(String::new(), |p| format!(" from {}", size(p.size)));
+            let name = way.next_to.as_deref().unwrap_or("Windows");
             (
-                format!("Next to Windows, with {adamite} for Adamite"),
-                format!("Windows shrinks{was} to {}.", size(keeps)),
+                format!("Next to {name}, with {adamite} for Adamite"),
+                format!("{name} shrinks{was} to {}.", size(keeps)),
             )
         }
         None => (

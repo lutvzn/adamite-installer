@@ -5,8 +5,8 @@ use std::process::Command;
 
 pub const MIB: u64 = 1 << 20;
 const GB: u64 = 1_000_000_000;
-/// What Windows keeps on top of what it uses, for its updates and files.
-const WINDOWS_SPARE: u64 = 20 * GB;
+/// What the other system keeps on top of what it uses, for its updates and files.
+const SPARE: u64 = 20 * GB;
 
 /// One way to put Adamite next to what's there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,11 +18,18 @@ pub struct Beside {
     pub size: u64,
     /// The EFI partition, which Windows and Adamite share.
     pub esp: u32,
+    /// What gets smaller, such as "Windows" or "Ubuntu 24.04 LTS". None in free space.
+    pub next_to: Option<String>,
 }
 
-/// The way with the most room for Adamite. `ntfs_min` says how small an NTFS partition can get, and runs
-/// only if there isn't enough free space. `sized` makes it smaller.
-pub fn room(disk: &Disk, ntfs_min: impl Fn(u32) -> Result<u64, String>) -> Result<Beside, String> {
+/// The ways with the most room for Adamite: in free space if there's enough, or else next to Windows and
+/// each Linux that can get smaller. `min` says how small a partition can get, and `os` what Linux is on
+/// it. Both run only if there isn't enough free space. `sized` gives Adamite less room.
+pub fn rooms(
+    disk: &Disk,
+    min: impl Fn(&Part) -> Result<u64, String>,
+    os: impl Fn(&Part) -> Option<String>,
+) -> Result<Vec<Beside>, String> {
     let esp = esp(disk)?;
     let mut parts: Vec<&Part> = disk.parts.iter().collect();
     parts.sort_by_key(|p| p.start);
@@ -47,54 +54,76 @@ pub fn room(disk: &Disk, ntfs_min: impl Fn(u32) -> Result<u64, String>) -> Resul
         .filter(|(_, size)| *size >= MIN_SIZE)
         .max_by_key(|f| f.1)
     {
-        return Ok(Beside {
+        return Ok(vec![Beside {
             shrink: None,
             start,
             size,
             esp,
-        });
+            next_to: None,
+        }]);
     }
 
     // Windows' own partition is the largest of its data partitions. Its recovery partition is NTFS too.
-    let Some(i) = (0..parts.len())
+    let windows = (0..parts.len())
         .filter(|&i| parts[i].kind == "Microsoft basic data")
-        .max_by_key(|&i| parts[i].size)
-    else {
-        return Err("There's not enough free space, and no Windows to make smaller.".into());
-    };
-    match parts[i].fstype.as_str() {
-        "ntfs" => {}
-        "BitLocker" => {
-            return Err(
-                "Windows uses BitLocker, so it can't be made smaller. Turn off BitLocker or \
-                        device encryption in Windows first."
-                    .into(),
+        .max_by_key(|&i| parts[i].size);
+    let mut why = None;
+    let mut found: Vec<(usize, String)> = Vec::new();
+    match windows.map(|i| (i, parts[i].fstype.as_str())) {
+        Some((i, "ntfs")) => found.push((i, "Windows".into())),
+        Some((_, "BitLocker")) => {
+            why = Some(
+                "Windows uses BitLocker, so it can't be made smaller. Turn off BitLocker or device \
+                 encryption in Windows first."
+                    .to_owned(),
             );
         }
-        _ => return Err("There's not enough free space, and no Windows to make smaller.".into()),
+        _ => {}
     }
-    let windows = parts[i];
-    let keeps = up(ntfs_min(windows.number)? + WINDOWS_SPARE);
-    let (_, after) = free_after(i);
-    let until = up(windows.start + windows.size) + after;
-    let room = until.saturating_sub(windows.start + keeps);
-    if room < MIN_SIZE {
-        return Err(format!(
-            "There isn't enough room next to Windows. Adamite needs {} GB, and Windows has to keep {} GB.",
-            MIN_SIZE / GB,
-            keeps / GB
-        ));
+    for (i, part) in parts.iter().enumerate() {
+        if matches!(part.fstype.as_str(), "ext4" | "btrfs")
+            && part.size > MIN_SIZE
+            && let Some(name) = os(part)
+        {
+            found.push((i, name));
+        }
     }
-    Ok(sized(
-        disk,
-        &Beside {
-            shrink: Some((windows.number, 0)),
+    let mut ways = Vec::new();
+    for (i, name) in found {
+        let other = parts[i];
+        let keeps = match min(other) {
+            Ok(min) => up(min + SPARE),
+            Err(e) => {
+                why.get_or_insert(e);
+                continue;
+            }
+        };
+        let (_, after) = free_after(i);
+        let until = up(other.start + other.size) + after;
+        let room = until.saturating_sub(other.start + keeps);
+        if room < MIN_SIZE {
+            why.get_or_insert(format!(
+                "There isn't enough room next to {name}. Adamite needs {} GB, and {name} has to keep {} GB.",
+                MIN_SIZE / GB,
+                keeps / GB
+            ));
+            continue;
+        }
+        let max = Beside {
+            shrink: Some((other.number, 0)),
             start: until - room,
             size: room,
             esp,
-        },
-        room,
-    ))
+            next_to: Some(name),
+        };
+        ways.push(sized(disk, &max, room));
+    }
+    if ways.is_empty() {
+        return Err(why.unwrap_or_else(|| {
+            "There's not enough free space, and no Windows or Linux to make smaller.".into()
+        }));
+    }
+    Ok(ways)
 }
 
 /// The same way with less room for Adamite. Its partition stays at the end of the room, and Windows, or
@@ -118,7 +147,51 @@ pub fn sized(disk: &Disk, max: &Beside, size: u64) -> Beside {
         start,
         size: until - start,
         esp: max.esp,
+        next_to: max.next_to.clone(),
     }
+}
+
+/// The name of the Linux on a partition, from its os-release. Btrfs puts it in a subvolume, such as
+/// Ubuntu's @ or Fedora's root.
+pub fn os_name(partition: &str, fstype: &str) -> Option<String> {
+    let dir = "/run/adamite-look-os";
+    std::fs::create_dir_all(dir).ok()?;
+    // Read only, and without replaying the journal, so nothing on it changes.
+    let options = if fstype == "btrfs" {
+        "ro,subvolid=5"
+    } else {
+        "ro,noload"
+    };
+    let mounted = Command::new("mount")
+        .args(["-o", options, partition, dir])
+        .status()
+        .ok()?
+        .success();
+    if !mounted {
+        return None;
+    }
+    let mut said = None;
+    for root in ["", "@/", "root/", "@root/"] {
+        for file in ["etc/os-release", "usr/lib/os-release"] {
+            if said.is_none()
+                && let Ok(text) = std::fs::read_to_string(format!("{dir}/{root}{file}"))
+            {
+                said = parse_os_release(&text);
+            }
+        }
+    }
+    let _ = Command::new("umount").arg(dir).status();
+    said
+}
+
+fn parse_os_release(text: &str) -> Option<String> {
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .map(|v| v.trim().trim_matches(['"', '\'']).to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    value("PRETTY_NAME").or_else(|| value("NAME"))
 }
 
 fn esp(disk: &Disk) -> Result<u32, String> {
@@ -211,11 +284,17 @@ mod tests {
     #[test]
     fn makes_windows_smaller() {
         let disk = windows(512, 512 * GB / MIB - 117 - 1 - 1024);
-        let max = room(&disk, |n| {
-            assert_eq!(n, 3);
-            Ok(60 * GB)
-        })
-        .unwrap();
+        let max = rooms(
+            &disk,
+            |p| {
+                assert_eq!(p.number, 3);
+                Ok(60 * GB)
+            },
+            |_| None,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(max.next_to.as_deref(), Some("Windows"));
         assert_eq!(max.size / GB, 430);
         let ways: Vec<Beside> = [1, 32, 128, 430, 999]
             .map(|gb| sized(&disk, &max, gb * GB))
@@ -249,7 +328,9 @@ mod tests {
     fn uses_free_space_without_asking_windows() {
         // C: left 200 GB free.
         let disk = windows(512, 250 * GB / MIB);
-        let max = room(&disk, |_| panic!("no need to look at Windows")).unwrap();
+        let max = rooms(&disk, |_| panic!("no need to look at Windows"), |_| None)
+            .unwrap()
+            .remove(0);
         assert_eq!(max.shrink, None);
         assert_eq!(max.start, disk.parts[2].start + disk.parts[2].size);
         assert!(max.size > 200 * GB);
@@ -262,25 +343,67 @@ mod tests {
     }
 
     #[test]
+    fn finds_linux_next_to_windows() {
+        // A Windows that uses most of its partition, and Ubuntu in ext4 after it.
+        let mut disk = windows(512, 200 * GB / MIB);
+        disk.parts[3] = Part {
+            number: 4,
+            start: disk.parts[2].start + disk.parts[2].size,
+            size: 300 * GB,
+            fstype: "ext4".into(),
+            kind: "Linux filesystem".into(),
+            label: String::new(),
+        };
+        let ways = rooms(
+            &disk,
+            |p| Ok(if p.number == 3 { 190 * GB } else { 50 * GB }),
+            |p| (p.number == 4).then(|| "Ubuntu 24.04 LTS".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(ways.len(), 1, "Windows has no room to spare: {ways:?}");
+        let ubuntu = &ways[0];
+        assert_eq!(ubuntu.next_to.as_deref(), Some("Ubuntu 24.04 LTS"));
+        let (number, keeps) = ubuntu.shrink.unwrap();
+        assert_eq!((number, keeps), (4, up(70 * GB)));
+        assert_eq!(disk.parts[3].start + keeps, ubuntu.start);
+    }
+
+    #[test]
+    fn reads_os_release() {
+        assert_eq!(
+            parse_os_release("NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\n").as_deref(),
+            Some("Arch Linux")
+        );
+        assert_eq!(parse_os_release("NAME=Fedora\n").as_deref(), Some("Fedora"));
+        assert_eq!(parse_os_release("ID=x\n"), None);
+    }
+
+    #[test]
     fn says_why_not() {
         let mut full = windows(128, 128 * GB / MIB - 117 - 1 - 1024);
-        let err = room(&full, |_| Ok(100 * GB)).unwrap_err();
+        let err = rooms(&full, |_| Ok(100 * GB), |_| None).unwrap_err();
         assert!(err.contains("Windows has to keep 120 GB"), "{err}");
         assert!(
-            room(&full, |_| Err(why_not(
-                "Windows is hibernated, refused to mount."
-            )))
+            rooms(
+                &full,
+                |_| Err(why_not("Windows is hibernated, refused to mount.")),
+                |_| None
+            )
             .unwrap_err()
             .contains("Shift")
         );
         full.parts[2].fstype = "BitLocker".into();
         assert!(
-            room(&full, |_| unreachable!())
+            rooms(&full, |_| unreachable!(), |_| None)
                 .unwrap_err()
                 .contains("BitLocker")
         );
         full.parts.remove(0);
-        assert!(room(&full, |_| unreachable!()).unwrap_err().contains("EFI"));
+        assert!(
+            rooms(&full, |_| unreachable!(), |_| None)
+                .unwrap_err()
+                .contains("EFI")
+        );
     }
 
     #[test]

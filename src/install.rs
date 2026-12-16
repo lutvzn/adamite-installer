@@ -91,10 +91,13 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
                 Step::Checking => details,
                 // ntfsresize is safe to stop, but the partition table may already have changed.
                 Step::MakingRoom => match &choices.how {
-                    How::Beside(Beside { shrink: Some(_), .. }) => format!(
-                        "Windows couldn't be made smaller. Windows should still start, but check that it \
-                         does before trying again. ({details})"
-                    ),
+                    How::Beside(way @ Beside { shrink: Some(_), .. }) => {
+                        let name = way.next_to.as_deref().unwrap_or("Windows");
+                        format!(
+                            "{name} couldn't be made smaller. It should still start, but check that it \
+                             does before trying again. ({details})"
+                        )
+                    }
                     How::Manual(_) => format!("The partitions couldn't be changed. ({details})"),
                     _ => format!("Adamite's partition couldn't be made. ({details})"),
                 },
@@ -146,8 +149,16 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         );
     }
 
+    let fstype = |number: u32| {
+        let part = choices.disk.parts.iter().find(|p| p.number == number);
+        part.map_or("", |p| p.fstype.as_str())
+    };
     let shrinks: Vec<(u32, u64)> = match &choices.how {
-        How::Beside(way) => way.shrink.into_iter().collect(),
+        How::Beside(way) => way
+            .shrink
+            .filter(|s| fstype(s.0) == "ntfs")
+            .into_iter()
+            .collect(),
         How::Manual(layout) => layout
             .ops()
             .into_iter()
@@ -163,6 +174,9 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             .collect(),
         How::Erase => Vec::new(),
     };
+    if let How::Beside(way) = &choices.how {
+        check_efi(&choices.disk.partition(way.esp))?;
+    }
     for (number, size) in shrinks {
         // Before anything is written, so that a Windows that didn't shut down fully changes nothing.
         let part = choices.disk.partition(number);
@@ -208,15 +222,13 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             let efi = format!("{TARGET}/boot/efi");
             fs::create_dir_all(&efi).map_err(|e| format!("{efi}: {e}"))?;
             command("mount", &[&esp, &efi], None)?;
-            let windows = Path::new(&efi)
-                .join("EFI/Microsoft/Boot/bootmgfw.efi")
-                .is_file();
+            let others = other_systems(Path::new(&efi));
             command("bootc", &beside_args(source()?), None)?;
             on_step(Step::SettingUp);
-            if windows {
+            if !others.is_empty() {
                 write(
                     Path::new(&format!("{TARGET}/boot/grub2/custom.cfg")),
-                    WINDOWS_ENTRY,
+                    &others,
                 )?;
             }
         }
@@ -256,25 +268,17 @@ impl Drop for Awake {
     }
 }
 
-/// Shrinks Windows if it has to, and makes Adamite's partition. Returns that partition.
+/// Shrinks the other system if it has to, and makes Adamite's partition. Returns that partition.
 fn make_room(disk: &Disk, way: &Beside) -> Result<String, String> {
     // In the log, so the old partition table can be put back by hand.
     command("sfdisk", &["--dump", &disk.path()], None)?;
     if let Some((number, size)) = way.shrink {
-        let part = disk.partition(number);
-        let bytes = size.to_string();
-        command(
-            "ntfsresize",
-            &["--no-progress-bar", "--size", &bytes, &part],
-            Some("y\n"),
-        )?;
-        // The same start, a smaller size.
-        let line = format!(", {}MiB\n", size / MIB);
-        command(
-            "sfdisk",
-            &["--no-reread", "-N", &number.to_string(), &disk.path()],
-            Some(&line),
-        )?;
+        let fstype = disk
+            .parts
+            .iter()
+            .find(|p| p.number == number)
+            .map(|p| p.fstype.as_str());
+        resize(disk, number, size, Some(fstype.unwrap_or("ntfs")), false)?;
     }
     let line = format!(
         "start={}MiB, size={}MiB, type={LINUX}\n",
@@ -299,23 +303,136 @@ fn make_room(disk: &Disk, way: &Beside) -> Result<String, String> {
 
 use crate::editor::LINUX;
 
+/// Adamite's boot files go in the EFI partition's fedora folder, so another system's there would be lost.
+fn check_efi(partition: &str) -> Result<(), String> {
+    let dir = "/run/adamite-look-efi";
+    fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    command("mount", &["-o", "ro", partition, dir], None)?;
+    let taken = Path::new(dir).join("EFI/fedora").exists();
+    command("umount", &[dir], None)?;
+    if taken {
+        return Err("The EFI partition has a folder named fedora already, from Fedora or a system based on \
+                    it, such as Bazzite. Adamite's boot files would replace it, and that system wouldn't \
+                    start any more. Install Adamite on another disk, or change the partitions yourself."
+            .into());
+    }
+    Ok(())
+}
+
+/// Tells the kernel about a changed partition table.
+fn reread(disk: &Disk) -> Result<(), String> {
+    command("partx", &["--update", &disk.path()], None)?;
+    command("udevadm", &["settle"], None)
+}
+
+/// Makes a partition smaller or larger, and its filesystem with it unless `fstype` is None. It keeps
+/// its start.
+fn resize(
+    disk: &Disk,
+    number: u32,
+    size: u64,
+    fstype: Option<&str>,
+    grow: bool,
+) -> Result<(), String> {
+    let part = disk.partition(number);
+    let line = format!(", {}MiB\n", size / MIB);
+    let table = || {
+        command(
+            "sfdisk",
+            &["--no-reread", "-N", &number.to_string(), &disk.path()],
+            Some(&line),
+        )?;
+        reread(disk)
+    };
+    let dir = "/run/adamite-resize";
+    let btrfs = |to: &str| -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+        command("mount", &[&part, dir], None)?;
+        let done = command("btrfs", &["filesystem", "resize", to, dir], None);
+        command("umount", &[dir], None)?;
+        done
+    };
+    let bytes = size.to_string();
+    let kib = format!("{}K", size / 1024);
+    match (fstype, grow) {
+        (None | Some(""), _) => table(),
+        (Some("ntfs"), false) => {
+            command(
+                "ntfsresize",
+                &["--no-progress-bar", "--size", &bytes, &part],
+                Some("y\n"),
+            )?;
+            table()
+        }
+        (Some("ntfs"), true) => {
+            table()?;
+            command("ntfsresize", &["--no-progress-bar", &part], Some("y\n"))
+        }
+        (Some("ext4"), false) => {
+            command("e2fsck", &["-f", "-y", &part], None)?;
+            command("resize2fs", &[&part, &kib], None)?;
+            table()
+        }
+        (Some("ext4"), true) => {
+            table()?;
+            command("e2fsck", &["-f", "-y", &part], None)?;
+            command("resize2fs", &[&part], None)
+        }
+        (Some("btrfs"), false) => {
+            btrfs(&bytes)?;
+            table()
+        }
+        (Some("btrfs"), true) => {
+            table()?;
+            btrfs("max")
+        }
+        (Some(other), _) => Err(format!("{other} partitions can't be resized.")),
+    }
+}
+
+/// A menu entry for each other system on the EFI partition, for GRUB's menu, which then shows for 5
+/// seconds instead of staying hidden. Empty if there's none. Adamite's own folder is fedora.
+fn other_systems(efi: &Path) -> String {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for dir in fs::read_dir(efi.join("EFI"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = dir.file_name().to_string_lossy().into_owned();
+        let (title, loaders): (String, &[&str]) = match name.to_lowercase().as_str() {
+            "fedora" | "boot" => continue,
+            "microsoft" => ("Windows".into(), &["Boot/bootmgfw.efi"]),
+            _ => {
+                let mut title = name.clone();
+                title[..1].make_ascii_uppercase();
+                (title, &["shimx64.efi", "grubx64.efi"])
+            }
+        };
+        if let Some(loader) = loaders.iter().find(|l| dir.path().join(l).is_file()) {
+            found.push((title, format!("/EFI/{name}/{loader}")));
+        }
+    }
+    found.sort();
+    let mut menu = String::new();
+    for (title, loader) in &found {
+        menu.push_str(&format!(
+            "menuentry '{title}' {{\n  insmod part_gpt\n  insmod fat\n  insmod chain\n  \
+             search --no-floppy --file --set=root {loader}\n  chainloader {loader}\n}}\n"
+        ));
+    }
+    if menu.is_empty() {
+        menu
+    } else {
+        format!("set timeout_style=menu\nset timeout=5\n{menu}")
+    }
+}
+
 /// Changes the partitions as planned, and returns Adamite's partition and the EFI partition.
 fn apply(disk: &Disk, layout: &Layout) -> Result<(String, String), String> {
     let path = disk.path();
     // In the log, so the old partition table can be put back by hand.
     command("sfdisk", &["--dump", &path], None)?;
-    let reread = || -> Result<(), String> {
-        command("partx", &["--update", &path], None)?;
-        command("udevadm", &["settle"], None)
-    };
-    let dir = "/run/adamite-resize";
-    let btrfs_resize = |part: &str, to: &str| -> Result<(), String> {
-        fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
-        command("mount", &[part, dir], None)?;
-        let done = command("btrfs", &["filesystem", "resize", to, dir], None);
-        command("umount", &[dir], None)?;
-        done
-    };
     // The partition is found by where it starts, because new ones get numbers only when they're made.
     let mut found: Vec<(u64, String)> = Vec::new();
     let mut creates = String::new();
@@ -328,63 +445,14 @@ fn apply(disk: &Disk, layout: &Layout) -> Result<(String, String), String> {
                     &["--no-reread", "--delete", &path, &number.to_string()],
                     None,
                 )?;
-                reread()?;
+                reread(disk)?;
             }
             Op::Resize {
                 number,
                 size,
                 fstype,
                 grow,
-            } => {
-                let part = disk.partition(number);
-                let line = format!(", {}MiB\n", size / MIB);
-                let table = || {
-                    command(
-                        "sfdisk",
-                        &["--no-reread", "-N", &number.to_string(), &path],
-                        Some(&line),
-                    )?;
-                    reread()
-                };
-                let bytes = size.to_string();
-                let kib = format!("{}K", size / 1024);
-                match (fstype.as_deref(), grow) {
-                    (None | Some(""), _) => table()?,
-                    (Some("ntfs"), false) => {
-                        command(
-                            "ntfsresize",
-                            &["--no-progress-bar", "--size", &bytes, &part],
-                            Some("y\n"),
-                        )?;
-                        table()?;
-                    }
-                    (Some("ntfs"), true) => {
-                        table()?;
-                        command("ntfsresize", &["--no-progress-bar", &part], Some("y\n"))?;
-                    }
-                    (Some("ext4"), false) => {
-                        command("e2fsck", &["-f", "-y", &part], None)?;
-                        command("resize2fs", &[&part, &kib], None)?;
-                        table()?;
-                    }
-                    (Some("ext4"), true) => {
-                        table()?;
-                        command("e2fsck", &["-f", "-y", &part], None)?;
-                        command("resize2fs", &[&part], None)?;
-                    }
-                    (Some("btrfs"), false) => {
-                        btrfs_resize(&part, &bytes)?;
-                        table()?;
-                    }
-                    (Some("btrfs"), true) => {
-                        table()?;
-                        btrfs_resize(&part, "max")?;
-                    }
-                    (Some(other), _) => {
-                        return Err(format!("{other} partitions can't be resized."));
-                    }
-                }
-            }
+            } => resize(disk, number, size, fstype.as_deref(), grow)?,
             Op::SetType { number, kind } => {
                 command(
                     "sfdisk",
@@ -397,7 +465,7 @@ fn apply(disk: &Disk, layout: &Layout) -> Result<(String, String), String> {
                     ],
                     None,
                 )?;
-                reread()?;
+                reread(disk)?;
             }
             Op::Create { start, size, kind } => creates.push_str(&format!(
                 "start={}MiB, size={}MiB, type={kind}\n",
@@ -414,7 +482,7 @@ fn apply(disk: &Disk, layout: &Layout) -> Result<(String, String), String> {
                     args.push(&path);
                     command("sfdisk", &args, Some(&creates))?;
                     creates.clear();
-                    reread()?;
+                    reread(disk)?;
                 }
                 if found.is_empty() {
                     let now = disk.refreshed().ok_or("The disk isn't there any more.")?;
@@ -454,18 +522,6 @@ fn apply(disk: &Disk, layout: &Layout) -> Result<(String, String), String> {
     };
     Ok((part_at(layout.root)?, part_at(layout.esp)?))
 }
-
-/// In GRUB's menu, which shows for 5 seconds instead of staying hidden.
-const WINDOWS_ENTRY: &str = "set timeout_style=menu
-set timeout=5
-menuentry 'Windows' {
-  insmod part_gpt
-  insmod fat
-  insmod chain
-  search --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi
-  chainloader /EFI/Microsoft/Boot/bootmgfw.efi
-}
-";
 
 fn beside_args(source: &str) -> [&str; 9] {
     [
@@ -720,6 +776,40 @@ fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_other_systems() {
+        let efi = std::env::temp_dir().join(format!("adamite-efi-{}", std::process::id()));
+        for file in [
+            "EFI/Microsoft/Boot/bootmgfw.efi",
+            "EFI/ubuntu/shimx64.efi",
+            "EFI/arch/grubx64.efi",
+            "EFI/fedora/shimx64.efi",
+            "EFI/Boot/bootx64.efi",
+            "EFI/empty/readme.txt",
+        ] {
+            let path = efi.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let menu = other_systems(&efi);
+        fs::remove_dir_all(&efi).unwrap();
+        let titles: Vec<&str> = menu
+            .lines()
+            .filter(|l| l.starts_with("menuentry"))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "menuentry 'Arch' {",
+                "menuentry 'Ubuntu' {",
+                "menuentry 'Windows' {"
+            ]
+        );
+        assert!(menu.contains("chainloader /EFI/ubuntu/shimx64.efi"));
+        assert!(menu.starts_with("set timeout_style=menu"));
+        assert_eq!(other_systems(Path::new("/nonexistent")), "");
+    }
 
     #[test]
     fn exact_bootc_arguments() {
