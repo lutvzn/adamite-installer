@@ -10,7 +10,7 @@ use std::{
 };
 
 const SOURCE: &str = "oci:/run/install/repo/adamite:adamite";
-const UPDATES: &str = "ghcr.io/lutvzn/adamite:experimental";
+const UPDATES: &str = "ghcr.io/lutvzn/adamite:latest";
 const TARGET: &str = "/run/adamite-target";
 pub const LOG: &str = "/run/adamite-installer.log";
 
@@ -362,7 +362,7 @@ mod tests {
         assert_eq!(
             bootc_args("/dev/disk/by-diskseq/4").join(" "),
             "install to-disk --wipe --filesystem btrfs --source-imgref oci:/run/install/repo/adamite:adamite \
-             --target-imgref ghcr.io/lutvzn/adamite:experimental --skip-fetch-check /dev/disk/by-diskseq/4"
+             --target-imgref ghcr.io/lutvzn/adamite:latest --skip-fetch-check /dev/disk/by-diskseq/4"
         );
     }
 
