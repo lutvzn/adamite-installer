@@ -77,7 +77,8 @@ nmcli)
     case $* in
     *general*) [ -e /run/pretend-wifi ] && echo full || echo none ;;
     *--active*) [ -e /run/pretend-wifi ] && echo 'Cafe:802-11-wireless' ;;
-    *list*) printf 'Home\\:5G:82:WPA2\nCafe:61:\nNeighbour:30:WPA2 WPA3\n' ;;
+    # Cafe's signal goes up and down every few seconds, as real ones do, so the order of the list changes.
+    *list*) printf 'Home\\:5G:82:WPA2\nCafe:%s:\nNeighbour:30:WPA2 WPA3\n' "$(($(date +%s) / 3 % 2 * 30 + 61))" ;;
     *connect*)
         sleep 2
         [ "$PRETEND_WIFI" != wrong ] || { echo 'Error: Secrets were required, but not provided.' >&2; exit 4; }

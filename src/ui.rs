@@ -1562,6 +1562,10 @@ impl Ui {
         if same(&self.wifis.borrow(), &wifis) && *self.connected_to.borrow() == connected {
             return;
         }
+        // Rebuilding unselects the network for a moment, which hides its password field while it's typed in.
+        if self.join_box.is_visible() && *self.connected_to.borrow() == connected {
+            return;
+        }
         let focused = self
             .wifi_list
             .state_flags()
