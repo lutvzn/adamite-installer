@@ -444,12 +444,12 @@ fn make_room(
 }
 
 /// Adamite's own EFI partition, next to a Fedora that has the fedora folder on the other one.
-const OWN_ESP: u64 = 512 * MIB;
+pub const OWN_ESP: u64 = 512 * MIB;
 
 use crate::editor::{EFI, LINUX};
 
 /// Whether an EFI partition has a fedora folder, which is where Adamite's boot files go too.
-fn has_fedora(partition: &str) -> Result<bool, String> {
+pub fn has_fedora(partition: &str) -> Result<bool, String> {
     let dir = "/run/adamite-look-efi";
     fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     command("mount", &["-o", "ro", partition, dir], None)?;
@@ -861,7 +861,7 @@ pub fn recovery_key() -> String {
 
 /// Adamite's encrypted partition while it's open, and the /boot next to it.
 const OPENED: &str = "adamite-root";
-const BOOT_SIZE: u64 = 1024 * MIB;
+pub const BOOT_SIZE: u64 = 1024 * MIB;
 
 /// Whether installing from the USB stick, without the internet, is possible here.
 pub fn can_install_offline() -> bool {

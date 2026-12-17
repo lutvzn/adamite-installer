@@ -365,10 +365,14 @@ struct Ui {
     parts: Parts,
     /// The way next to Windows with the most room, which the slider makes smaller.
     room: RefCell<Option<Beside>>,
+    /// EFI partitions with a fedora folder, next to which Adamite gets an EFI partition of its own.
+    fedora_esps: RefCell<Vec<u32>>,
     room_scale: gtk::Scale,
     room_bar: gtk::DrawingArea,
     room_left: gtk::Label,
     room_right: gtk::Label,
+    /// The least and most room the slider gives Adamite, in GB.
+    room_limits: Cell<(f64, f64)>,
     start_label: gtk::Label,
     /// Something is wrong that only another PC or USB stick fixes.
     blocked: Cell<bool>,
@@ -491,7 +495,17 @@ pub fn open() {
         connected_to: RefCell::default(),
         join_box: gtk::Box::new(gtk::Orientation::Vertical, 8),
         join_label: text(""),
-        wifi_list: list("Wi-Fi network"),
+        wifi_list: {
+            let list = list("Wi-Fi network");
+            let none = text("No Wi-Fi networks found. Connect a cable, or go on without the internet.");
+            none.add_css_class("dim-label");
+            none.set_margin_top(12);
+            none.set_margin_bottom(12);
+            none.set_margin_start(12);
+            none.set_margin_end(12);
+            list.set_placeholder(Some(&none));
+            list
+        },
         wifis: RefCell::default(),
         wifi_password: entry(true),
         join: bar_button("Connect"),
@@ -523,6 +537,7 @@ pub fn open() {
         how: RefCell::default(),
         parts: parts(),
         room: RefCell::default(),
+        fedora_esps: RefCell::default(),
         room_scale: gtk::Scale::builder()
             .orientation(gtk::Orientation::Horizontal)
             .draw_value(false)
@@ -534,6 +549,7 @@ pub fn open() {
             .build(),
         room_left: text(""),
         room_right: text(""),
+        room_limits: Cell::new((0.0, 0.0)),
         start_label: gtk::Label::builder()
             .wrap(true)
             .justify(gtk::Justification::Center)
@@ -749,8 +765,8 @@ impl Ui {
                 .build(),
         );
         content.append(&text(
-            "This erases one disk of this device and installs Adamite on it. Nothing is erased before you \
-             have answered a few questions and confirmed the last one.",
+            "This installs Adamite on this device: on a whole disk, or next to the system that's on it. \
+             Nothing changes before you have answered a few questions and confirmed the last one.",
         ));
         content.append(&self.problems);
         let controls = gtk::Box::builder()
@@ -1722,6 +1738,20 @@ impl Ui {
         self.encrypt.get_visible() && self.encrypt.is_active()
     }
 
+    /// What Adamite's boot partitions take of its room, so that the sizes shown are its own partition's.
+    fn spent(&self, way: &Beside) -> u64 {
+        let esp = if self.fedora_esps.borrow().contains(&way.esp) {
+            install::OWN_ESP
+        } else {
+            0
+        };
+        esp + if self.encrypts() {
+            install::BOOT_SIZE
+        } else {
+            0
+        }
+    }
+
     fn chosen_wifi(&self) -> Option<Wifi> {
         selected(&self.wifi_list).and_then(|i| self.wifis.borrow().get(i).cloned())
     }
@@ -1804,17 +1834,22 @@ impl Ui {
             async move {
                 let looked = disk.clone();
                 let unlocked = ui.unlocked.borrow().clone();
-                let found = wait(move || {
+                let (found, fedora_esps) = wait(move || {
                     if looked.parts.is_empty() {
-                        return Ok(Vec::new());
+                        return (Ok(Vec::new()), Vec::new());
                     }
-                    beside::look(&looked, &unlocked)
+                    let found = beside::look(&looked, &unlocked);
+                    let mut esps: Vec<u32> = found.iter().flatten().map(|w| w.esp).collect();
+                    esps.dedup();
+                    esps.retain(|n| install::has_fedora(&looked.partition(*n)).unwrap_or(false));
+                    (found, esps)
                 })
                 .await;
                 // Someone went back and chose another disk meanwhile.
                 if ui.disk.borrow().as_ref() != Some(&disk) {
                     return;
                 }
+                ui.fedora_esps.replace(fedora_esps);
                 let mut hows: Vec<How> = match &found {
                     Ok(ways) => ways.iter().cloned().map(How::Beside).collect(),
                     Err(_) => Vec::new(),
@@ -1834,7 +1869,11 @@ impl Ui {
                     Ok(_) => ui.space_note.set_visible(false),
                 }
                 for how in &hows {
-                    ui.space_list.append(&how_row(&disk, how));
+                    let spent = match how {
+                        How::Beside(way) => ui.spent(way),
+                        _ => 0,
+                    };
+                    ui.space_list.append(&how_row(&disk, how, spent));
                 }
                 let chosen = ui.how.borrow().clone();
                 let row = hows.iter().position(|h| match (h, chosen.as_ref()) {
@@ -1957,7 +1996,17 @@ impl Ui {
         self.room_scale.connect_value_changed(glib::clone!(
             #[strong]
             ui,
-            move |_| ui.refresh_room()
+            move |scale| {
+                // It spans the whole bar, but Adamite gets no less than it needs, and the other system
+                // keeps what it uses.
+                let (min, most) = ui.room_limits.get();
+                let value = scale.value();
+                if value < min || value > most {
+                    scale.set_value(value.clamp(min, most));
+                    return;
+                }
+                ui.refresh_room()
+            }
         ));
         self.room_bar.set_draw_func(glib::clone!(
             #[strong]
@@ -1977,16 +2026,30 @@ impl Ui {
         };
         // Windows is on the left of the bar, so Adamite gets more toward the left.
         self.room_scale.set_inverted(max.shrink.is_some());
-        let (min, max) = (MIN_SIZE as f64 / 1e9, max.size as f64 / 1e9);
-        let step = ((max - min) / 100.0).max(1.0).round();
+        let (min, most, whole) = (
+            MIN_SIZE as f64 / 1e9,
+            max.size as f64 / 1e9,
+            self.room_span(&max) as f64 / 1e9,
+        );
+        let step = ((most - min) / 100.0).max(1.0).round();
+        self.room_limits.set((min, most));
         self.room_scale.set_adjustment(&gtk::Adjustment::new(
-            ((min + max) / 2.0).round(),
-            min,
-            max,
+            ((min + most) / 2.0).round(),
+            0.0,
+            whole,
             step,
             step * 10.0,
             0.0,
         ));
+    }
+
+    /// The bar's bytes: the partition that gets smaller and the room after it, or the free space.
+    fn room_span(&self, max: &Beside) -> u64 {
+        let disk = self.disk.borrow();
+        let windows = max
+            .shrink
+            .and_then(|(n, _)| disk.as_ref()?.parts.iter().find(|p| p.number == n).cloned());
+        max.start + max.size - windows.map_or(max.start, |w| w.start)
     }
 
     /// The way next to Windows, with as much room as the slider says.
@@ -2001,7 +2064,7 @@ impl Ui {
         let (Some(way), Some(disk)) = (self.sized(), self.disk.borrow().clone()) else {
             return;
         };
-        let adamite = format!("Adamite gets {}", size(way.size));
+        let adamite = format!("Adamite gets {}", size(way.size - self.spent(&way)));
         match self.room.borrow().as_ref().and_then(|m| m.shrink) {
             Some((number, _)) => {
                 let windows = disk.parts.iter().find(|p| p.number == number);
@@ -2038,6 +2101,16 @@ impl Ui {
             .and_then(|(n, _)| disk.parts.iter().find(|p| p.number == n));
         let from = windows.map_or(max.start, |w| w.start);
         let total = (until - from) as f64;
+        // Where the handle is, which is about where the bytes say, unless the handle isn't laid out yet.
+        let (start, end) = self.room_scale.slider_range();
+        let handle = self
+            .room_scale
+            .compute_point(
+                &self.room_bar,
+                &gtk::graphene::Point::new((start + end) as f32 / 2.0, 0.0),
+            )
+            .map(|p| f64::from(p.x()))
+            .filter(|_| end > start);
         let ntfs = (0.33, 0.52, 0.86, 1.0);
         let free = (1.0, 1.0, 1.0, 0.08);
         let adamite = (0.25, 0.88, 0.82, 1.0);
@@ -2049,9 +2122,16 @@ impl Ui {
                 (way.start + way.size, until, free),
             ]
         };
+        let at = |bytes: u64| {
+            let x = (bytes - from) as f64 / total * width;
+            match handle {
+                Some(h) if bytes != from && bytes != until => h,
+                _ => x,
+            }
+        };
         for (start, end, (r, g, b, a)) in pieces {
-            let x = (start - from) as f64 / total * width;
-            let w = (end - start) as f64 / total * width;
+            let x = at(start);
+            let w = at(end) - x;
             cr.set_source_rgba(r, g, b, a);
             cr.rectangle(x + 1.0, 0.0, (w - 2.0).max(0.0), height);
             let _ = cr.fill();
@@ -2577,7 +2657,7 @@ impl Ui {
                 "How",
                 match &*self.how.borrow() {
                     Some(How::Beside(way)) => {
-                        let (title, about) = beside_words(disk.as_ref(), way);
+                        let (title, about) = beside_words(disk.as_ref(), way, self.spent(way));
                         format!("{title}. {about}")
                     }
                     Some(How::Manual(layout)) => {
@@ -3106,11 +3186,27 @@ fn describe(disk: &Disk) -> String {
 }
 
 fn contents(disk: &Disk) -> String {
-    match disk.partitions {
-        _ if disk.windows => "Has Windows on it".into(),
-        0 => "Empty".into(),
-        1 => "Has 1 partition on it".into(),
-        n => format!("Has {n} partitions on it"),
+    let has = |types: &[&str]| {
+        disk.parts
+            .iter()
+            .any(|p| types.contains(&p.fstype.as_str()))
+    };
+    let mut found = Vec::new();
+    if disk.windows {
+        found.push("Windows");
+    }
+    if has(&["ext4", "btrfs", "xfs", "f2fs"]) {
+        found.push("Linux");
+    }
+    if has(&["crypto_LUKS"]) {
+        found.push("an encrypted partition");
+    }
+    match (found.as_slice(), disk.partitions) {
+        ([], 0) => "Empty".into(),
+        ([], 1) => "Has 1 partition on it".into(),
+        ([], n) => format!("Has {n} partitions on it"),
+        ([one], _) => format!("Has {one} on it"),
+        ([first @ .., last], _) => format!("Has {} and {last} on it", first.join(", ")),
     }
 }
 
@@ -3132,28 +3228,28 @@ fn disk_row(disk: &Disk) -> gtk::ListBoxRow {
 
 /// A way to install, in a heading and a line, and for the summary.
 /// The way with the most room, in the list of ways to install.
-fn room_words(way: &Beside) -> (String, String) {
+fn room_words(way: &Beside, spent: u64) -> (String, String) {
     let name = way.next_to.as_deref().unwrap_or("Windows");
     match way.shrink {
         Some(_) => (
             format!("Next to {name}"),
             format!(
                 "{name} gets smaller, and you choose how much room Adamite gets: up to {}.",
-                size(way.size)
+                size(way.size - spent)
             ),
         ),
         None => (
             "In the free space".into(),
             format!(
                 "Up to {} for Adamite. Nothing else on the disk changes.",
-                size(way.size)
+                size(way.size - spent)
             ),
         ),
     }
 }
 
-fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
-    let adamite = size(way.size);
+fn beside_words(disk: Option<&Disk>, way: &Beside, spent: u64) -> (String, String) {
+    let adamite = size(way.size - spent);
     match way.shrink {
         Some((number, keeps)) => {
             let was = disk
@@ -3172,9 +3268,9 @@ fn beside_words(disk: Option<&Disk>, way: &Beside) -> (String, String) {
     }
 }
 
-fn how_row(disk: &Disk, how: &How) -> gtk::ListBoxRow {
+fn how_row(disk: &Disk, how: &How, spent: u64) -> gtk::ListBoxRow {
     let (title, about) = match how {
-        How::Beside(way) => room_words(way),
+        How::Beside(way) => room_words(way, spent),
         How::Manual(_) => (
             "Change the partitions yourself".into(),
             "Delete, make and resize partitions, and choose where Adamite goes. Nothing changes before \
@@ -3497,6 +3593,45 @@ mod tests {
                 (None, None, None)
             );
         }
+    }
+
+    #[test]
+    fn says_whats_on_a_disk() {
+        let part = |fstype: &str| crate::disk::Part {
+            number: 1,
+            start: 0,
+            size: 0,
+            fstype: fstype.into(),
+            kind: String::new(),
+            label: String::new(),
+        };
+        let disk = |windows: bool, fstypes: &[&str]| Disk {
+            seq: 1,
+            size: 0,
+            model: String::new(),
+            serial: String::new(),
+            kind: Kind::Internal,
+            partitions: fstypes.len(),
+            windows,
+            parts: fstypes.iter().map(|f| part(f)).collect(),
+        };
+        assert_eq!(contents(&disk(false, &[])), "Empty");
+        assert_eq!(
+            contents(&disk(false, &["vfat", "swap"])),
+            "Has 2 partitions on it"
+        );
+        assert_eq!(
+            contents(&disk(true, &["vfat", "ntfs"])),
+            "Has Windows on it"
+        );
+        assert_eq!(
+            contents(&disk(false, &["vfat", "btrfs"])),
+            "Has Linux on it"
+        );
+        assert_eq!(
+            contents(&disk(true, &["ntfs", "ext4", "crypto_LUKS"])),
+            "Has Windows, Linux and an encrypted partition on it"
+        );
     }
 
     #[test]
