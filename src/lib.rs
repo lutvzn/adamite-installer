@@ -3,9 +3,7 @@
 pub mod beside;
 pub mod disk;
 pub mod editor;
-pub mod gamepad;
 pub mod install;
-pub mod keyboard;
 pub mod lists;
 pub mod luks;
 pub mod machine;

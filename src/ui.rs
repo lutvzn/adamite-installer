@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use adamite_keyboard::gamepad::{self, Button};
+use adamite_keyboard::keyboard::{self, GAMEPAD, Press};
 use adw::prelude::*;
 use gtk::{DirectionType, gdk, gio, glib, pango};
 
@@ -15,9 +17,7 @@ use crate::beside::{self, Beside, MIB};
 use crate::disk::{self, Disk, Kind};
 use crate::disk::{MIN_SIZE, size};
 use crate::editor::{self, Fs, Item as Piece, Layout, MIN_PART};
-use crate::gamepad::{self, Button};
 use crate::install::{self, Choices, Failure, How, Step};
-use crate::keyboard::{self, GAMEPAD, Press};
 use crate::lists::{self, Group, Item};
 use crate::luks;
 use crate::machine;
@@ -2904,21 +2904,16 @@ impl Ui {
             ui,
             move |press| ui.press(press)
         ));
-        let clamp = adw::Clamp::builder()
-            .maximum_size(1100)
-            .tightening_threshold(1100)
-            .css_classes(["keys"])
-            .child(&keys)
-            .build();
-        self.keys.set_child(Some(&clamp));
-        // Four rows of 48 pixels on a 7-inch screen, or 60 if there's room, and a margin.
+        self.keys.set_child(Some(&keys));
         self.window.connect_realize(move |window| {
             let Some(surface) = window.surface() else {
                 return;
             };
-            let clamp = clamp.clone();
+            let keys = keys.clone();
             surface.connect_height_notify(move |surface| {
-                clamp.set_height_request(if surface.height() < 700 { 200 } else { 248 });
+                keys.set_height_request(keyboard::height(surface.height()));
+                keys.set_css_classes(keyboard::size(surface.height()));
+                keys.add_css_class("keys");
             });
         });
         let press = glib::clone!(
@@ -2952,7 +2947,7 @@ impl Ui {
             ui,
             move |there| set_class(&ui.window, GAMEPAD, there)
         );
-        gamepad::watch(press, connected);
+        gamepad::watch(false, press, connected);
     }
 
     /// Moves around with a game controller while the touch keyboard is closed.
@@ -3539,7 +3534,9 @@ fn badged(button: &gtk::Button, which: Button) -> gtk::Overlay {
         .child(button)
         .css_classes(["badged"])
         .build();
-    place.add_overlay(&keyboard::badge(which));
+    let badge = keyboard::badge(which);
+    badge.set_valign(gtk::Align::Center);
+    place.add_overlay(&badge);
     place
 }
 

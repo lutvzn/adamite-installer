@@ -11,13 +11,12 @@ fn main() {
     }
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
     let display = gdk::Display::default().expect("GTK started without a display");
-    let css = gtk::CssProvider::new();
-    css.load_from_string(include_str!("style.css"));
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    for style in [adamite_keyboard::keyboard::STYLE, include_str!("style.css")] {
+        let css = gtk::CssProvider::new();
+        css.load_from_string(style);
+        let priority = gtk::STYLE_PROVIDER_PRIORITY_APPLICATION;
+        gtk::style_context_add_provider_for_display(&display, &css, priority);
+    }
     ui::open();
     glib::MainLoop::new(None, false).run();
 }

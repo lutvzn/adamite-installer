@@ -41,10 +41,8 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
   Boot on. Adamite's `build-iso.sh` already adds files to it.
 - **GNOME Kiosk is the compositor.** It's on the ISO, where Anaconda uses it (checked). Cage isn't
   (checked).
-- **The touch keyboard and controller code come from adamite-greeter:** `src/keyboard.rs` and
-  `src/gamepad.rs`. They are unchanged copies of its working folder on 2026-12-14, so commit `d7394c2` plus
-  changes that weren't committed yet. Compare them again once those are. Fix bugs in both
-  places. If that gets tiresome, move them to a shared crate.
+- **The touch keyboard and controller code are in [adamite-keyboard](https://github.com/lutvzn/adamite-keyboard),**
+  which adamite-greeter uses too. `Cargo.toml` names the version. To try a change there first, see its README.
 - **The first version erases the whole disk.** `to-disk` can't do anything else (checked).
 - **The first version doesn't encrypt.** See "Encryption".
 - **Fedora's installer stays in the boot menu,** for dual boot, encryption and anything unusual.
@@ -334,7 +332,8 @@ mkdir /run/t && cd /run/t && tar -xf /dev/disk/by-id/virtio-share
 echo 'a password' | ./install target ana 'Ana Souza' br America/Sao_Paulo
 ```
 
-The only crate besides GTK's and libadwaita's is `serde_json`, for the output of `lsblk`.
+The only crates besides GTK's and libadwaita's are `serde_json`, for the output of `lsblk`, and our own
+`adamite-keyboard`.
 
 `build-iso.sh` should become part of the one in the Adamite repository, so that the ISO is only written once. The
 installed system doesn't need the installer.
