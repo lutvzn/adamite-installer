@@ -1,6 +1,7 @@
 //! The window: one page after the other, and what moves between them.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use crate::gamepad::{self, Button};
 use crate::install::{self, Choices, Failure, How, Step};
 use crate::keyboard::{self, GAMEPAD, Press};
 use crate::lists::{self, Group, Item};
+use crate::luks;
 use crate::machine;
 use crate::network::{self, Wifi};
 use crate::user::{self, User};
@@ -348,6 +350,16 @@ struct Ui {
     /// The ways to install on the chosen disk, one for each row.
     space_list: gtk::ListBox,
     space_note: gtk::Label,
+    /// The disk's encrypted partitions that aren't unlocked yet, and the card to unlock one.
+    locked_heading: gtk::Label,
+    locked_list: gtk::ListBox,
+    locked: RefCell<Vec<u32>>,
+    unlock_box: gtk::Box,
+    unlock_label: gtk::Label,
+    unlock_entry: gtk::Entry,
+    unlock_button: gtk::Button,
+    /// Passphrases that unlock encrypted partitions, by the partition's path.
+    unlocked: RefCell<HashMap<String, String>>,
     hows: RefCell<Vec<How>>,
     how: RefCell<Option<How>>,
     parts: Parts,
@@ -495,6 +507,18 @@ pub fn open() {
         disk: RefCell::default(),
         space_list: list("Where to install"),
         space_note: text(""),
+        locked_heading: gtk::Label::builder()
+            .label("Encrypted partitions")
+            .xalign(0.0)
+            .css_classes(["heading", "dim-label"])
+            .build(),
+        locked_list: list("Encrypted partitions"),
+        locked: RefCell::default(),
+        unlock_box: gtk::Box::new(gtk::Orientation::Vertical, 8),
+        unlock_label: text(""),
+        unlock_entry: entry(true),
+        unlock_button: bar_button("Unlock"),
+        unlocked: RefCell::default(),
         hows: RefCell::default(),
         how: RefCell::default(),
         parts: parts(),
@@ -513,6 +537,7 @@ pub fn open() {
         start_label: gtk::Label::builder()
             .wrap(true)
             .justify(gtk::Justification::Center)
+            .valign(gtk::Align::Center)
             .build(),
         blocked: Cell::new(true),
         refuses_adamite: Cell::default(),
@@ -626,6 +651,23 @@ impl Ui {
         let space = gtk::Box::new(gtk::Orientation::Vertical, 12);
         self.space_note.add_css_class("dim-label");
         space.append(&self.space_note);
+        self.unlock_entry.set_hexpand(true);
+        self.unlock_entry
+            .update_property(&[gtk::accessible::Property::Label("Passphrase")]);
+        self.unlock_entry.set_placeholder_text(Some("Passphrase"));
+        self.unlock_button.add_css_class("suggested-action");
+        let typing = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        typing.append(&self.unlock_entry);
+        typing.append(&self.unlock_button);
+        self.unlock_label.add_css_class("heading");
+        self.unlock_box.add_css_class("card");
+        self.unlock_box.add_css_class("join");
+        self.unlock_box.append(&self.unlock_label);
+        self.unlock_box.append(&typing);
+        // First, because what's on an encrypted partition shows only once it's unlocked.
+        space.append(&self.locked_heading);
+        space.append(&self.locked_list);
+        space.append(&self.unlock_box);
         space.append(&scrolled(&self.space_list));
         add(
             Page::Space,
@@ -883,6 +925,8 @@ impl Ui {
     fn confirm_page(&self) -> gtk::Widget {
         let face = gtk::Overlay::builder().child(&self.filling).build();
         face.add_overlay(&self.start_label);
+        // Its text wraps on small screens, so the button grows to fit it.
+        face.set_measure_overlay(&self.start_label, true);
         self.start.set_child(Some(&face));
         self.start.update_property(&[
             gtk::accessible::Property::Label("Erase the disk and install"),
@@ -1054,6 +1098,36 @@ impl Ui {
                 ui.next.grab_focus();
             }
         ));
+        self.locked_list.connect_row_selected(glib::clone!(
+            #[strong]
+            ui,
+            move |list, _| {
+                let number = selected(list).and_then(|i| ui.locked.borrow().get(i).copied());
+                ui.unlock_box.set_visible(number.is_some());
+                if let Some(number) = number {
+                    ui.unlock_label
+                        .set_label(&format!("Passphrase for partition {number}"));
+                    ui.unlock_entry.set_text("");
+                }
+            }
+        ));
+        self.locked_list.connect_row_activated(glib::clone!(
+            #[strong]
+            ui,
+            move |_, _| {
+                ui.unlock_entry.grab_focus();
+            }
+        ));
+        self.unlock_button.connect_clicked(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.unlock()
+        ));
+        self.unlock_entry.connect_activate(glib::clone!(
+            #[strong]
+            ui,
+            move |_| ui.unlock()
+        ));
         self.connect_parts();
         self.wifi_list.connect_row_selected(glib::clone!(
             #[strong]
@@ -1153,7 +1227,12 @@ impl Ui {
                 move |_| ui.fields.message.set_visible(false)
             ));
         }
-        for entry in self.fields.all().into_iter().chain([&self.wifi_password]) {
+        for entry in self
+            .fields
+            .all()
+            .into_iter()
+            .chain([&self.wifi_password, &self.unlock_entry])
+        {
             let touch = gtk::GestureClick::builder()
                 .touch_only(true)
                 .propagation_phase(gtk::PropagationPhase::Capture)
@@ -1724,15 +1803,12 @@ impl Ui {
             ui,
             async move {
                 let looked = disk.clone();
+                let unlocked = ui.unlocked.borrow().clone();
                 let found = wait(move || {
                     if looked.parts.is_empty() {
                         return Ok(Vec::new());
                     }
-                    beside::rooms(
-                        &looked,
-                        |p| editor::min_size(&looked.partition(p.number), &p.fstype),
-                        |p| beside::os_name(&looked.partition(p.number), &p.fstype),
-                    )
+                    beside::look(&looked, &unlocked)
                 })
                 .await;
                 // Someone went back and chose another disk meanwhile.
@@ -1745,7 +1821,13 @@ impl Ui {
                 };
                 hows.push(How::Erase);
                 hows.push(How::Manual(Layout::new(&disk)));
+                // In free space, nothing gets smaller, so there's nothing to unlock.
+                let free = matches!(&found, Ok(ways) if ways.iter().any(|w| w.shrink.is_none()));
+                let locked = ui.show_locked(&disk, free);
                 match &found {
+                    Err(_) if locked => ui.space_note.set_label(
+                        "To install Adamite next to the system on an encrypted partition, unlock it first.",
+                    ),
                     Err(why) => ui
                         .space_note
                         .set_label(&format!("Adamite can't go next to what's there. {why}")),
@@ -1781,6 +1863,80 @@ impl Ui {
                         .or_else(|| ui.space_list.row_at_index(0))
                 {
                     row.grab_focus();
+                }
+            }
+        ));
+    }
+
+    /// Lists the encrypted partitions that aren't unlocked, unless there's free space. Says if there are any.
+    fn show_locked(&self, disk: &Disk, free: bool) -> bool {
+        let unlocked = self.unlocked.borrow();
+        let locked: Vec<u32> = disk
+            .parts
+            .iter()
+            .filter(|p| {
+                !free
+                    && p.fstype == "crypto_LUKS"
+                    && p.size > MIN_SIZE
+                    && !unlocked.contains_key(&disk.partition(p.number))
+            })
+            .map(|p| p.number)
+            .collect();
+        self.locked_list.remove_all();
+        for number in &locked {
+            let part = disk.parts.iter().find(|p| p.number == *number);
+            let row = how_row_words(
+                &format!(
+                    "Encrypted partition {number}, {}",
+                    size(part.map_or(0, |p| p.size))
+                ),
+                "Unlock it with its passphrase to install Adamite next to the system on it.",
+            );
+            self.locked_list.append(&row);
+        }
+        self.locked_heading.set_visible(!locked.is_empty());
+        self.locked_list.set_visible(!locked.is_empty());
+        self.unlock_box.set_visible(false);
+        let any = !locked.is_empty();
+        self.locked.replace(locked);
+        any
+    }
+
+    fn unlock(self: &Rc<Self>) {
+        let Some(number) =
+            selected(&self.locked_list).and_then(|i| self.locked.borrow().get(i).copied())
+        else {
+            return;
+        };
+        let Some(disk) = self.disk.borrow().clone() else {
+            return;
+        };
+        let part = disk.partition(number);
+        let pass = self.unlock_entry.text().to_string();
+        self.unlock_button.set_sensitive(false);
+        self.unlock_label.set_label("Unlocking…");
+        self.show_keys(false);
+        let ui = self;
+        glib::spawn_future_local(glib::clone!(
+            #[strong]
+            ui,
+            async move {
+                let (tried, tried_pass) = (part.clone(), pass.clone());
+                let result =
+                    wait(move || luks::look(&tried, &tried_pass).map(|_| luks::close())).await;
+                ui.unlock_button.set_sensitive(true);
+                match result {
+                    Ok(()) => {
+                        ui.unlocked.borrow_mut().insert(part, pass);
+                        ui.unlock_entry.set_text("");
+                        ui.look_for_room();
+                    }
+                    Err(why) => {
+                        let message = format!("Partition {number}: {why}");
+                        ui.unlock_label.set_label(&message);
+                        ui.unlock_label
+                            .announce(&message, gtk::AccessibleAnnouncementPriority::High);
+                    }
                 }
             }
         ));
@@ -2553,6 +2709,17 @@ impl Ui {
             How::Manual(_) => "Changing the partitions".into(),
             _ => "Making room for Adamite".into(),
         };
+        let unlock = match &how {
+            How::Beside(Beside {
+                shrink: Some((number, _)),
+                ..
+            }) => self
+                .unlocked
+                .borrow()
+                .get(&disk.partition(*number))
+                .cloned(),
+            _ => None,
+        };
         let choices = Choices {
             disk,
             user: self.fields.user(),
@@ -2567,6 +2734,7 @@ impl Ui {
             },
             how,
             recovery_key: self.encrypts().then(install::recovery_key),
+            unlock,
         };
         self.recovery
             .set_label(choices.recovery_key.as_deref().unwrap_or_default());
@@ -3028,9 +3196,13 @@ fn how_row(disk: &Disk, how: &How) -> gtk::ListBoxRow {
             },
         ),
     };
-    let name = text(&title);
+    how_row_words(&title, &about)
+}
+
+fn how_row_words(title: &str, about: &str) -> gtk::ListBoxRow {
+    let name = text(title);
     name.add_css_class("heading");
-    let about = text(&about);
+    let about = text(about);
     about.add_css_class("dim-label");
     let both = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)

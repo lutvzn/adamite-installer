@@ -13,7 +13,7 @@ use adamite_installer::{
     install::{Choices, How, Source, can_install_offline, install, recovery_key},
     user::User,
 };
-use std::{env, io, process::exit};
+use std::{collections::HashMap, env, io, process::exit};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -36,8 +36,17 @@ fn main() {
         uid: 1000,
         gid: 1000,
     };
+    // UNLOCK=<passphrase> unlocks the disk's encrypted partitions.
+    let unlock = env::var("UNLOCK").ok();
+    let unlocked: HashMap<String, String> = disk
+        .parts
+        .iter()
+        .filter(|p| p.fstype == "crypto_LUKS")
+        .filter_map(|p| Some((disk.partition(p.number), unlock.clone()?)))
+        .collect();
     let choices = Choices {
         disk: disk.clone(),
+        unlock,
         user,
         layout: layout.clone(),
         variant: String::new(),
@@ -49,12 +58,7 @@ fn main() {
         how: match env::var_os("BESIDE") {
             _ if env::var_os("MANUAL").is_some() => How::Manual(manual(&disk)),
             Some(_) => {
-                let ways = beside::rooms(
-                    &disk,
-                    |p| editor::min_size(&disk.partition(p.number), &p.fstype),
-                    |p| beside::os_name(&disk.partition(p.number), &p.fstype),
-                )
-                .unwrap_or_else(|why| panic!("{why}"));
+                let ways = beside::look(&disk, &unlocked).unwrap_or_else(|why| panic!("{why}"));
                 // BESIDE=Ubuntu goes next to the system with Ubuntu in its name.
                 let wanted = env::var("BESIDE").unwrap_or_default();
                 let way = ways

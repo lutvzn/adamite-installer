@@ -4,6 +4,7 @@ use crate::{
     beside::{self, Beside, MIB},
     disk::Disk,
     editor::{Layout, Op},
+    luks,
     user::User,
 };
 use std::{
@@ -36,6 +37,8 @@ pub struct Choices {
     pub how: How,
     /// Encrypts Adamite's partition, which this device's TPM unlocks, or else this key. None doesn't.
     pub recovery_key: Option<String>,
+    /// The passphrase of the encrypted partition that gets smaller, if it's encrypted.
+    pub unlock: Option<String>,
 }
 
 /// What happens to the disk.
@@ -193,6 +196,17 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         }
         How::Erase => false,
     };
+    if let How::Beside(Beside {
+        shrink: Some((number, _)),
+        ..
+    }) = &choices.how
+        && fstype(*number) == "crypto_LUKS"
+    {
+        // Before anything is written, as is the passphrase.
+        let pass = choices.unlock.as_deref().unwrap_or_default();
+        luks::open(&choices.disk.partition(*number), pass, false)?;
+        luks::close();
+    }
     for (number, size) in shrinks {
         // Before anything is written, so that a Windows that didn't shut down fully changes nothing.
         let part = choices.disk.partition(number);
@@ -226,7 +240,9 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
         _ => {
             on_step(Step::MakingRoom);
             let (part, esp) = match &choices.how {
-                How::Beside(way) => make_room(&choices.disk, way, own_esp)?,
+                How::Beside(way) => {
+                    make_room(&choices.disk, way, own_esp, choices.unlock.as_deref())?
+                }
                 How::Manual(layout) => apply(&choices.disk, layout)?,
                 How::Erase => erase(&choices.disk)?,
             };
@@ -359,7 +375,12 @@ impl Drop for Awake {
 
 /// Shrinks the other system if it has to, and makes Adamite's partition, and its own EFI partition at the
 /// start of the room if `own_esp`. Returns both.
-fn make_room(disk: &Disk, way: &Beside, own_esp: bool) -> Result<(String, String), String> {
+fn make_room(
+    disk: &Disk,
+    way: &Beside,
+    own_esp: bool,
+    unlock: Option<&str>,
+) -> Result<(String, String), String> {
     // In the log, so the old partition table can be put back by hand.
     command("sfdisk", &["--dump", &disk.path()], None)?;
     if let Some((number, size)) = way.shrink {
@@ -368,7 +389,18 @@ fn make_room(disk: &Disk, way: &Beside, own_esp: bool) -> Result<(String, String
             .iter()
             .find(|p| p.number == number)
             .map(|p| p.fstype.as_str());
-        resize(disk, number, size, Some(fstype.unwrap_or("ntfs")), false)?;
+        if fstype == Some("crypto_LUKS") {
+            // The filesystem inside gets smaller, then the partition. The encryption's header stays.
+            let part = disk.partition(number);
+            let opened = luks::open(&part, unlock.unwrap_or_default(), true)?;
+            let shrunk = luks::look_open(&part, &opened)
+                .and_then(|(fstype, header)| shrink_fs(&opened, &fstype, size - header));
+            luks::close();
+            shrunk?;
+            resize(disk, number, size, None, false)?;
+        } else {
+            resize(disk, number, size, Some(fstype.unwrap_or("ntfs")), false)?;
+        }
     }
     let esp_size = if own_esp { OWN_ESP } else { 0 };
     let start = way.start + esp_size;
@@ -482,50 +514,53 @@ fn resize(
         )?;
         reread(disk)
     };
-    let dir = "/run/adamite-resize";
-    let btrfs = |to: &str| -> Result<(), String> {
-        fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
-        command("mount", &[&part, dir], None)?;
-        let done = command("btrfs", &["filesystem", "resize", to, dir], None);
-        command("umount", &[dir], None)?;
-        done
-    };
-    let bytes = size.to_string();
-    let kib = format!("{}K", size / 1024);
     match (fstype, grow) {
         (None | Some(""), _) => table(),
-        (Some("ntfs"), false) => {
-            command(
-                "ntfsresize",
-                &["--no-progress-bar", "--size", &bytes, &part],
-                Some("y\n"),
-            )?;
+        (Some(fstype), false) => {
+            shrink_fs(&part, fstype, size)?;
             table()
         }
         (Some("ntfs"), true) => {
             table()?;
             command("ntfsresize", &["--no-progress-bar", &part], Some("y\n"))
         }
-        (Some("ext4"), false) => {
-            command("e2fsck", &["-f", "-y", &part], None)?;
-            command("resize2fs", &[&part, &kib], None)?;
-            table()
-        }
         (Some("ext4"), true) => {
             table()?;
             command("e2fsck", &["-f", "-y", &part], None)?;
             command("resize2fs", &[&part], None)
         }
-        (Some("btrfs"), false) => {
-            btrfs(&bytes)?;
-            table()
-        }
         (Some("btrfs"), true) => {
             table()?;
-            btrfs("max")
+            btrfs_resize(&part, "max")
         }
-        (Some(other), _) => Err(format!("{other} partitions can't be resized.")),
+        (Some(other), true) => Err(format!("{other} partitions can't be resized.")),
     }
+}
+
+/// Makes the filesystem on a partition, or in an opened encrypted one, `size` bytes small.
+fn shrink_fs(device: &str, fstype: &str, size: u64) -> Result<(), String> {
+    match fstype {
+        "ntfs" => command(
+            "ntfsresize",
+            &["--no-progress-bar", "--size", &size.to_string(), device],
+            Some("y\n"),
+        ),
+        "ext4" => {
+            command("e2fsck", &["-f", "-y", device], None)?;
+            command("resize2fs", &[device, &format!("{}K", size / 1024)], None)
+        }
+        "btrfs" => btrfs_resize(device, &size.to_string()),
+        other => Err(format!("{other} partitions can't be resized.")),
+    }
+}
+
+fn btrfs_resize(device: &str, to: &str) -> Result<(), String> {
+    let dir = "/run/adamite-resize";
+    fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    command("mount", &[device, dir], None)?;
+    let done = command("btrfs", &["filesystem", "resize", to, dir], None);
+    command("umount", &[dir], None)?;
+    done
 }
 
 /// A menu entry for each other system on the EFI partition with this filesystem ID, for GRUB's menu,
@@ -995,6 +1030,7 @@ fn unmount() -> Result<(), String> {
     if Path::new(&format!("/dev/mapper/{OPENED}")).exists() {
         command("cryptsetup", &["close", OPENED], None)?;
     }
+    luks::close();
     Ok(())
 }
 

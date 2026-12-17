@@ -7,6 +7,7 @@ pub mod gamepad;
 pub mod install;
 pub mod keyboard;
 pub mod lists;
+pub mod luks;
 pub mod machine;
 pub mod network;
 pub mod ui;

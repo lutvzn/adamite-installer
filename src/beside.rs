@@ -1,6 +1,8 @@
 //! Installing next to what's on a disk: into free space, or into space that Windows gives up.
 
 use crate::disk::{Disk, MIN_SIZE, Part};
+use crate::{editor, luks};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,7 +15,7 @@ const SPARE: u64 = 20 * GB;
 /// One way to put Adamite next to what's there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Beside {
-    /// The NTFS partition that gets smaller, and its new size. None if the space is free already.
+    /// The partition that gets smaller, and its new size. None if the space is free already.
     pub shrink: Option<(u32, u64)>,
     /// Where Adamite's partition goes, in bytes. Both are whole MiB.
     pub start: u64,
@@ -83,7 +85,7 @@ pub fn rooms(
         _ => {}
     }
     for (i, part) in parts.iter().enumerate() {
-        if matches!(part.fstype.as_str(), "ext4" | "btrfs")
+        if matches!(part.fstype.as_str(), "ext4" | "btrfs" | "crypto_LUKS")
             && part.size > MIN_SIZE
             && let Some(name) = os(part)
         {
@@ -126,6 +128,38 @@ pub fn rooms(
         }));
     }
     Ok(ways)
+}
+
+/// `rooms` on a real disk. Encrypted partitions are looked into if `unlocked` has their passphrase, by
+/// their path.
+pub fn look(disk: &Disk, unlocked: &HashMap<String, String>) -> Result<Vec<Beside>, String> {
+    let inside = |p: &Part| {
+        let part = disk.partition(p.number);
+        let pass = unlocked.get(&part).filter(|_| p.fstype == "crypto_LUKS");
+        (part, pass)
+    };
+    rooms(
+        disk,
+        |p| match inside(p) {
+            (part, Some(pass)) => {
+                let (opened, fstype, header) = luks::look(&part, pass)?;
+                let min = editor::min_size(&opened, &fstype);
+                luks::close();
+                Ok(min? + header)
+            }
+            (part, None) => editor::min_size(&part, &p.fstype),
+        },
+        |p| match inside(p) {
+            (part, Some(pass)) => {
+                let (opened, fstype, _) = luks::look(&part, pass).ok()?;
+                let name = os_name(&opened, &fstype);
+                luks::close();
+                name
+            }
+            (_, None) if p.fstype == "crypto_LUKS" => None,
+            (part, None) => os_name(&part, &p.fstype),
+        },
+    )
 }
 
 /// The same way with less room for Adamite. Its partition stays at the end of the room, and Windows, or
@@ -423,6 +457,17 @@ mod tests {
         let (number, keeps) = ubuntu.shrink.unwrap();
         assert_eq!((number, keeps), (4, up(70 * GB)));
         assert_eq!(disk.parts[3].start + keeps, ubuntu.start);
+        // Encrypted, as Anatase is: a way only once it's unlocked, which `os` says.
+        disk.parts[3].fstype = "crypto_LUKS".into();
+        let locked = rooms(&disk, |_| Ok(190 * GB), |_| None);
+        assert!(locked.is_err(), "{locked:?}");
+        let unlocked = rooms(
+            &disk,
+            |p| Ok(if p.number == 3 { 190 * GB } else { 50 * GB }),
+            |p| (p.number == 4).then(|| "Anatase".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(unlocked[0].next_to.as_deref(), Some("Anatase"));
     }
 
     #[test]
