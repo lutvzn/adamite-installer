@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adamite-installer"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adamite-keyboard",
  "gtk4",
