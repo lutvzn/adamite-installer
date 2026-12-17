@@ -22,6 +22,11 @@ fn memory(info: &str) -> Option<u64> {
     line.trim().strip_suffix(" kB")?.parse().ok()
 }
 
+/// Whether there's a TPM 2.0, which can unlock an encrypted disk at boot.
+pub fn has_tpm2() -> bool {
+    std::fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major").is_ok_and(|v| v.trim() == "2")
+}
+
 /// Whether the PC would refuse to start Adamite: Secure Boot is on, and it doesn't trust the key.
 pub fn refuses_adamite() -> bool {
     let mokutil = |args: &[&str]| {

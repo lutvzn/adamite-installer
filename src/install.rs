@@ -8,8 +8,8 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::fs::symlink,
+    io::{Read, Write},
+    os::unix::fs::{OpenOptionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -34,6 +34,8 @@ pub struct Choices {
     pub hostname: String,
     pub source: Source,
     pub how: How,
+    /// Encrypts Adamite's partition, which this device's TPM unlocks, or else this key. None doesn't.
+    pub recovery_key: Option<String>,
 }
 
 /// What happens to the disk.
@@ -214,19 +216,19 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
     };
     fs::create_dir_all(TARGET).map_err(|e| format!("{TARGET}: {e}"))?;
     match &choices.how {
-        How::Erase => {
+        How::Erase if choices.recovery_key.is_none() => {
             on_step(Step::Copying);
             command("bootc", &bootc_args(&choices.disk.path(), source()?), None)?;
             on_step(Step::SettingUp);
             // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
             command("mount", &[&choices.disk.partition(3), TARGET], None)?;
         }
-        How::Beside(_) | How::Manual(_) => {
+        _ => {
             on_step(Step::MakingRoom);
             let (part, esp) = match &choices.how {
                 How::Beside(way) => make_room(&choices.disk, way, own_esp)?,
                 How::Manual(layout) => apply(&choices.disk, layout)?,
-                How::Erase => unreachable!(),
+                How::Erase => erase(&choices.disk)?,
             };
             on_step(Step::Copying);
             // The other systems are on the EFI partition Adamite uses, or the one it didn't, with Fedora.
@@ -244,7 +246,28 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             } else {
                 String::new()
             };
-            command("mount", &[&part, TARGET], None)?;
+            let luks = match &choices.recovery_key {
+                Some(key) => {
+                    let (boot, part) = split_boot(&choices.disk, &part)?;
+                    let uuid = encrypt(&part, key)?;
+                    let root = format!("/dev/mapper/{OPENED}");
+                    command(
+                        "mkfs.btrfs",
+                        &["--force", "--label", "adamite", &root],
+                        None,
+                    )?;
+                    command("mkfs.ext4", &["-F", "-L", "boot", &boot], None)?;
+                    command("mount", &[&root, TARGET], None)?;
+                    let dir = format!("{TARGET}/boot");
+                    fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+                    command("mount", &[&boot, &dir], None)?;
+                    Some(uuid)
+                }
+                None => {
+                    command("mount", &[&part, TARGET], None)?;
+                    None
+                }
+            };
             let efi = format!("{TARGET}/boot/efi");
             fs::create_dir_all(&efi).map_err(|e| format!("{efi}: {e}"))?;
             command("mount", &[&esp, &efi], None)?;
@@ -254,6 +277,8 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
                 other_systems(Path::new(&efi), &fs_uuid(&esp)?, None)
             };
             let source = source()?;
+            let args = beside_args(source, luks.as_deref());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             if own_esp {
                 let How::Beside(way) = &choices.how else {
                     unreachable!()
@@ -282,11 +307,11 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
                     None,
                 )?;
                 set_type(&choices.disk, way.esp, LINUX)?;
-                let installed = command("bootc", &beside_args(source), None);
+                let installed = command("bootc", &args, None);
                 set_type(&choices.disk, way.esp, EFI)?;
                 installed?;
             } else {
-                command("bootc", &beside_args(source), None)?;
+                command("bootc", &args, None)?;
             }
             on_step(Step::SettingUp);
             if !others.is_empty() {
@@ -654,8 +679,8 @@ fn apply(disk: &Disk, layout: &Layout) -> Result<(String, String), String> {
     Ok((part_at(layout.root)?, part_at(layout.esp)?))
 }
 
-fn beside_args(source: &str) -> [&str; 9] {
-    [
+fn beside_args(source: &str, luks: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = [
         "install",
         "to-filesystem",
         "--skip-finalize",
@@ -664,9 +689,144 @@ fn beside_args(source: &str) -> [&str; 9] {
         "--target-imgref",
         UPDATES,
         "--skip-fetch-check",
-        TARGET,
     ]
+    .map(Into::into)
+    .into();
+    if let Some(uuid) = luks {
+        // The system unlocks Adamite's partition with the TPM at boot, or else asks for the recovery key.
+        args.extend([
+            "--karg".into(),
+            format!("rd.luks.uuid={uuid}"),
+            "--karg".into(),
+            "rd.luks.options=tpm2-device=auto".into(),
+        ]);
+    }
+    args.push(TARGET.into());
+    args
 }
+
+/// A new partition table with an EFI partition and Adamite's, for an encrypted Adamite. Without encryption,
+/// bootc makes them.
+fn erase(disk: &Disk) -> Result<(String, String), String> {
+    let path = disk.path();
+    let table = format!(
+        "label: gpt\nsize={}MiB, type={EFI}\ntype={LINUX}\n",
+        OWN_ESP / MIB
+    );
+    command(
+        "sfdisk",
+        &["--wipe", "always", "--wipe-partitions", "always", &path],
+        Some(&table),
+    )?;
+    command("udevadm", &["settle"], None)?;
+    let esp = disk.partition(1);
+    command("mkfs.vfat", &["-F", "32", "-n", "EFI", &esp], None)?;
+    Ok((disk.partition(2), esp))
+}
+
+/// Splits Adamite's new partition in two: a /boot that GRUB can read, and the rest, to encrypt.
+fn split_boot(disk: &Disk, part: &str) -> Result<(String, String), String> {
+    let gone = "The disk isn't there any more.";
+    let now = disk.refreshed().ok_or(gone)?;
+    let old = now
+        .parts
+        .iter()
+        .find(|p| disk.partition(p.number) == part)
+        .ok_or("Adamite's new partition isn't there.")?;
+    let (start, end) = (old.start.div_ceil(MIB), (old.start + old.size) / MIB);
+    let boot = BOOT_SIZE / MIB;
+    command(
+        "sfdisk",
+        &["--delete", &disk.path(), &old.number.to_string()],
+        None,
+    )?;
+    let lines = format!(
+        "start={start}MiB, size={boot}MiB, type={LINUX}\nstart={}MiB, size={}MiB, type={LINUX}\n",
+        start + boot,
+        end - start - boot
+    );
+    command("sfdisk", &["--append", &disk.path()], Some(&lines))?;
+    command("udevadm", &["settle"], None)?;
+    let now = disk.refreshed().ok_or(gone)?;
+    let at = |mib: u64| {
+        now.parts
+            .iter()
+            .find(|p| p.start == mib * MIB)
+            .map(|p| disk.partition(p.number))
+            .ok_or("Adamite's new partitions aren't there.")
+    };
+    Ok((at(start)?, at(start + boot)?))
+}
+
+/// Encrypts Adamite's partition with the recovery key, lets this device's TPM unlock it too, and opens it
+/// as OPENED. Returns its UUID, by which the system finds it at boot.
+fn encrypt(part: &str, key: &str) -> Result<String, String> {
+    let file = "/run/adamite-recovery-key";
+    let _ = fs::remove_file(file);
+    // Only root can read it, and only while it's needed. Without a newline, which isn't typed at boot.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .and_then(|mut f| f.write_all(key.as_bytes()))
+        .map_err(|e| format!("{file}: {e}"))?;
+    let unlock = format!("--unlock-key-file={file}");
+    let done = command(
+        "cryptsetup",
+        &[
+            "luksFormat",
+            "--batch-mode",
+            "--type",
+            "luks2",
+            "--key-file",
+            file,
+            part,
+        ],
+        None,
+    )
+    // PCR 7 holds the Secure Boot state, so the TPM refuses when that changes, or for another system.
+    .and_then(|()| {
+        command(
+            "systemd-cryptenroll",
+            &["--tpm2-device=auto", "--tpm2-pcrs=7", &unlock, part],
+            None,
+        )
+    })
+    .and_then(|()| {
+        command(
+            "cryptsetup",
+            &["open", "--key-file", file, part, OPENED],
+            None,
+        )
+    });
+    let _ = fs::remove_file(file);
+    done?;
+    fs_uuid(part)
+}
+
+/// A key in systemd's format for recovery keys: 64 letters that are hard to mix up, in groups of eight.
+pub fn recovery_key() -> String {
+    const MODHEX: &[u8; 16] = b"cbdefghijklnrtuv";
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .expect("/dev/urandom can be read");
+    let letters: Vec<char> = bytes
+        .iter()
+        .flat_map(|b| [MODHEX[usize::from(b >> 4)], MODHEX[usize::from(b & 15)]])
+        .map(char::from)
+        .collect();
+    letters
+        .chunks(8)
+        .map(|group| group.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Adamite's encrypted partition while it's open, and the /boot next to it.
+const OPENED: &str = "adamite-root";
+const BOOT_SIZE: u64 = 1024 * MIB;
 
 /// Whether installing from the USB stick, without the internet, is possible here.
 pub fn can_install_offline() -> bool {
@@ -832,6 +992,9 @@ fn unmount() -> Result<(), String> {
             command("umount", &["--recursive", place], None)?;
         }
     }
+    if Path::new(&format!("/dev/mapper/{OPENED}")).exists() {
+        command("cryptsetup", &["close", OPENED], None)?;
+    }
     Ok(())
 }
 
@@ -907,6 +1070,29 @@ fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makes_recovery_keys() {
+        let key = recovery_key();
+        let groups: Vec<&str> = key.split('-').collect();
+        assert_eq!(groups.len(), 8, "{key}");
+        for group in groups {
+            assert_eq!(group.len(), 8, "{key}");
+            assert!(
+                group.chars().all(|c| "cbdefghijklnrtuv".contains(c)),
+                "{key}"
+            );
+        }
+        assert_ne!(key, recovery_key());
+        let args = beside_args(DOWNLOAD, Some("1234"));
+        assert_eq!(args.last().map(String::as_str), Some(TARGET));
+        assert!(args.contains(&"rd.luks.uuid=1234".to_owned()));
+        assert!(
+            !beside_args(DOWNLOAD, None)
+                .iter()
+                .any(|a| a.contains("luks"))
+        );
+    }
 
     #[test]
     fn finds_other_systems() {

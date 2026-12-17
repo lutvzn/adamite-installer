@@ -10,7 +10,7 @@ use adamite_installer::{
     beside::{self, MIB},
     disk::{self, Disk},
     editor::{self, Fs, Item, Layout},
-    install::{Choices, How, Source, can_install_offline, install},
+    install::{Choices, How, Source, can_install_offline, install, recovery_key},
     user::User,
 };
 use std::{env, io, process::exit};
@@ -43,6 +43,8 @@ fn main() {
         variant: String::new(),
         time_zone: time_zone.clone(),
         hostname: "adamite".into(),
+        // ENCRYPT=1 encrypts it, with a TPM if the VM has one.
+        recovery_key: env::var_os("ENCRYPT").map(|_| recovery_key()),
         // The test VM has no network.
         how: match env::var_os("BESIDE") {
             _ if env::var_os("MANUAL").is_some() => How::Manual(manual(&disk)),
@@ -73,6 +75,9 @@ fn main() {
     if let Err(failure) = install(&choices, |step| println!("{step:?}")) {
         eprintln!("{failure:?}");
         exit(1);
+    }
+    if let Some(key) = &choices.recovery_key {
+        println!("recovery key: {key}");
     }
 }
 

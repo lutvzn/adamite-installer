@@ -365,6 +365,11 @@ struct Ui {
     summary: gtk::Grid,
     /// Installs from the USB stick instead of downloading. Only where that's possible.
     offline: gtk::CheckButton,
+    /// Only there with a TPM 2.0.
+    encrypt: gtk::CheckButton,
+    /// Shows the recovery key when it's done.
+    recovery: gtk::Label,
+    recovery_box: gtk::Box,
     warnings: gtk::Box,
     start: gtk::Button,
     filling: gtk::ProgressBar,
@@ -521,6 +526,25 @@ pub fn open() {
                 "Install from this USB stick instead of downloading. Experimental, but works offline.",
             ))
             .build(),
+        encrypt: gtk::CheckButton::builder()
+            .child(&text(
+                "Encrypt Adamite. This device's TPM chip unlocks it when it starts, so nobody who takes the \
+                 disk out can read your files. You get a recovery key at the end.",
+            ))
+            .active(true)
+            .visible(false)
+            .build(),
+        recovery: gtk::Label::builder()
+            .selectable(true)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .css_classes(["title-3", "monospace"])
+            .build(),
+        recovery_box: gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .visible(false)
+            .build(),
         warnings: gtk::Box::new(gtk::Orientation::Vertical, 8),
         start: gtk::Button::builder()
             .css_classes(["destructive-action", "start"])
@@ -640,6 +664,19 @@ impl Ui {
             "Press Restart, and take out the USB stick as soon as the screen turns black. Next to another \
              system, choose it or Adamite in the menu that shows when the device starts.",
         ));
+        let heading = gtk::Label::builder()
+            .label("Your recovery key")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+        self.recovery_box.append(&heading);
+        self.recovery_box.append(&self.recovery);
+        self.recovery_box.append(&text(
+            "Write it down or take a photo of it, and keep it somewhere safe. Adamite asks for it when the TPM \
+             chip doesn't unlock the disk, for example after a firmware update or in another device. Without \
+             it, your files are lost then.",
+        ));
+        done.append(&self.recovery_box);
         self.restart.connect_clicked(|_| systemctl("reboot"));
         done.append(&self.restart);
         add(Page::Done, &page("", &done));
@@ -855,6 +892,7 @@ impl Ui {
         content.append(&self.warnings);
         content.append(&self.summary);
         content.append(&self.offline);
+        content.append(&self.encrypt);
         content.append(&badged(&self.start, Button::A));
         page("", &content)
     }
@@ -1043,11 +1081,13 @@ impl Ui {
             ui,
             move |_| ui.join()
         ));
-        self.offline.connect_toggled(glib::clone!(
-            #[strong]
-            ui,
-            move |_| ui.fill_summary()
-        ));
+        for check in [&self.offline, &self.encrypt] {
+            check.connect_toggled(glib::clone!(
+                #[strong]
+                ui,
+                move |_| ui.fill_summary()
+            ));
+        }
     }
 
     fn lists(&self, layouts: bool) -> &Lists {
@@ -1483,16 +1523,18 @@ impl Ui {
             ui,
             async move {
                 // These can't change.
-                let (memory, refuses, offline) = wait(|| {
+                let (memory, refuses, offline, tpm) = wait(|| {
                     (
                         machine::enough_memory(),
                         machine::refuses_adamite(),
                         install::can_install_offline(),
+                        machine::has_tpm2(),
                     )
                 })
                 .await;
                 ui.refuses_adamite.set(refuses);
                 ui.offline.set_visible(offline);
+                ui.encrypt.set_visible(tpm);
                 loop {
                     if matches!(ui.page.get(), Page::Welcome | Page::Disk) {
                         let disks = wait(disk::list).await;
@@ -1595,6 +1637,10 @@ impl Ui {
             };
         }
         self.refresh_join();
+    }
+
+    fn encrypts(&self) -> bool {
+        self.encrypt.get_visible() && self.encrypt.is_active()
     }
 
     fn chosen_wifi(&self) -> Option<Wifi> {
@@ -2410,7 +2456,12 @@ impl Ui {
             )),
             Some((
                 "Encryption",
-                "None. Anyone who has the disk can read your files.".into(),
+                if self.encrypts() {
+                    "With this device's TPM chip, and a recovery key you get at the end."
+                } else {
+                    "None. Anyone who has the disk can read your files."
+                }
+                .into(),
             )),
         ]
         .into_iter()
@@ -2515,7 +2566,12 @@ impl Ui {
                 install::Source::Download
             },
             how,
+            recovery_key: self.encrypts().then(install::recovery_key),
         };
+        self.recovery
+            .set_label(choices.recovery_key.as_deref().unwrap_or_default());
+        self.recovery_box
+            .set_visible(choices.recovery_key.is_some());
         self.go(Page::Installing);
         let step = Arc::new(AtomicUsize::new(0));
         let ui = self;
