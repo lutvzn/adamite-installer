@@ -1,6 +1,8 @@
 //! Installing next to what's on a disk: into free space, or into space that Windows gives up.
 
 use crate::disk::{Disk, MIN_SIZE, Part};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const MIB: u64 = 1 << 20;
@@ -170,22 +172,61 @@ pub fn os_name(partition: &str, fstype: &str) -> Option<String> {
     if !mounted {
         return None;
     }
-    let mut files = Vec::new();
-    for root in ["", "@/", "root/", "@root/"] {
-        files.push(format!("{dir}/{root}etc/os-release"));
-        files.push(format!("{dir}/{root}usr/lib/os-release"));
-        // Fedora Atomic systems, such as Bazzite or Silverblue, keep theirs in ostree's deployments.
-        for stateroot in subdirs(&format!("{dir}/{root}ostree/deploy")) {
-            for deployment in subdirs(&format!("{stateroot}/deploy")) {
-                files.push(format!("{deployment}/usr/lib/os-release"));
-            }
+    // Where a system's / can be: the filesystem itself, or one of its btrfs subvolumes.
+    let mut roots = Vec::new();
+    for root in ["", "@", "root", "@root"] {
+        let root = format!("{dir}/{root}");
+        // Fedora Atomic systems, such as Bazzite or Anatase, are in ostree's deployments.
+        for stateroot in subdirs(&format!("{root}/ostree/deploy")) {
+            roots.extend(subdirs(&format!("{stateroot}/deploy")));
         }
+        // openSUSE's is a snapshot.
+        roots.extend(
+            subdirs(&format!("{root}/.snapshots"))
+                .into_iter()
+                .map(|s| format!("{s}/snapshot")),
+        );
+        roots.push(root);
     }
-    let said = files
-        .iter()
-        .find_map(|f| parse_os_release(&std::fs::read_to_string(f).ok()?));
+    let said = roots.iter().find_map(|root| {
+        ["etc/os-release", "usr/lib/os-release"]
+            .iter()
+            .find_map(|f| parse_os_release(&read_inside(Path::new(root), f)?))
+    });
     let _ = Command::new("umount").arg(dir).status();
     said
+}
+
+/// Reads a file of a mounted system, and follows its links as that system would: an absolute one from its
+/// own /. NixOS's os-release is such a link, into /nix/store.
+fn read_inside(root: &Path, path: &str) -> Option<String> {
+    let mut done = PathBuf::new();
+    let mut todo: Vec<OsString> = Path::new(path).iter().rev().map(Into::into).collect();
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        match part.to_str() {
+            Some("/" | "." | "") => continue,
+            Some("..") => {
+                done.pop();
+                continue;
+            }
+            _ => {}
+        }
+        let next = done.join(&part);
+        let Ok(target) = std::fs::read_link(root.join(&next)) else {
+            done = next;
+            continue;
+        };
+        links += 1;
+        if links > 40 {
+            return None;
+        }
+        if target.is_absolute() {
+            done = PathBuf::new();
+        }
+        todo.extend(target.iter().rev().map(Into::into));
+    }
+    std::fs::read_to_string(root.join(done)).ok()
 }
 
 fn subdirs(dir: &str) -> Vec<String> {
@@ -382,6 +423,35 @@ mod tests {
         let (number, keeps) = ubuntu.shrink.unwrap();
         assert_eq!((number, keeps), (4, up(70 * GB)));
         assert_eq!(disk.parts[3].start + keeps, ubuntu.start);
+    }
+
+    #[test]
+    fn follows_links_inside() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("adamite-nixos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("nix/store/abc-etc/etc")).unwrap();
+        std::fs::write(
+            root.join("nix/store/abc-etc/etc/os-release"),
+            "NAME=NixOS\n",
+        )
+        .unwrap();
+        // As NixOS has them: both links absolute, the second one in the middle of the path.
+        symlink("/nix/store/abc-etc/etc", root.join("etc/static")).unwrap();
+        symlink("/etc/static/os-release", root.join("etc/os-release")).unwrap();
+        symlink("../etc/os-release", root.join("nix/up")).unwrap();
+        assert_eq!(
+            read_inside(&root, "etc/os-release").as_deref(),
+            Some("NAME=NixOS\n")
+        );
+        assert_eq!(
+            read_inside(&root, "nix/up").as_deref(),
+            Some("NAME=NixOS\n")
+        );
+        symlink("loop", root.join("loop")).unwrap();
+        assert_eq!(read_inside(&root, "loop"), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

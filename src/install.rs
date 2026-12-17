@@ -514,17 +514,30 @@ fn other_systems(efi: &Path, uuid: &str, fedora: Option<&str>) -> String {
         .flatten()
     {
         let name = dir.file_name().to_string_lossy().into_owned();
+        // Most start with shim and GRUB, openSUSE's without the x64. Then systemd-boot, rEFInd and Limine.
+        const LINUX: &[&str] = &[
+            "shimx64.efi",
+            "shim.efi",
+            "grubx64.efi",
+            "grub.efi",
+            "systemd-bootx64.efi",
+            "refind_x64.efi",
+            "BOOTX64.EFI",
+        ];
         let (title, loaders): (String, &[&str]) = match name.to_lowercase().as_str() {
             "fedora" => match fedora {
-                Some(title) => (title.into(), &["shimx64.efi", "grubx64.efi"]),
+                Some(title) => (title.into(), LINUX),
                 None => continue,
             },
             "boot" => continue,
             "microsoft" => ("Windows".into(), &["Boot/bootmgfw.efi"]),
+            "opensuse" => ("openSUSE".into(), LINUX),
+            // Arch, NixOS or Pop!_OS, which can't be told apart here.
+            "systemd" => ("Linux".into(), LINUX),
             _ => {
                 let mut title = name.clone();
                 title[..1].make_ascii_uppercase();
-                (title, &["shimx64.efi", "grubx64.efi"])
+                (title, LINUX)
             }
         };
         if let Some(loader) = loaders.iter().find(|l| dir.path().join(l).is_file()) {
@@ -905,6 +918,10 @@ mod tests {
             "EFI/fedora/shimx64.efi",
             "EFI/Boot/bootx64.efi",
             "EFI/empty/readme.txt",
+            "EFI/opensuse/grub.efi",
+            "EFI/opensuse/shim.efi",
+            "EFI/systemd/systemd-bootx64.efi",
+            "EFI/limine/BOOTX64.EFI",
         ] {
             let path = efi.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -923,10 +940,15 @@ mod tests {
             titles,
             [
                 "menuentry 'Arch' {",
+                "menuentry 'Limine' {",
+                "menuentry 'Linux' {",
                 "menuentry 'Ubuntu' {",
-                "menuentry 'Windows' {"
+                "menuentry 'Windows' {",
+                "menuentry 'openSUSE' {",
             ]
         );
+        assert!(menu.contains("chainloader /EFI/opensuse/shim.efi"));
+        assert!(menu.contains("chainloader /EFI/systemd/systemd-bootx64.efi"));
         assert!(menu.contains("chainloader /EFI/ubuntu/shimx64.efi"));
         assert!(menu.contains("search --no-floppy --fs-uuid --set=root AB12-CD34"));
         assert!(menu.starts_with("set timeout_style=menu"));
