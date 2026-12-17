@@ -396,17 +396,21 @@ pub fn open() {
     end.append(&badged(&next, Button::Menu));
     let power = corner_button("system-shutdown-symbolic", "Power");
     end.append(&power);
-    let bar = gtk::CenterBox::builder()
-        .start_widget(&badged(&back, Button::B))
-        .center_widget(&titles)
-        .end_widget(&end)
-        .css_classes(["bar"])
-        .build();
+    // The title takes what's left between the buttons, instead of staying in the middle: that needs room
+    // for the buttons on the right twice, more than a handheld at 2x scale has.
+    titles.set_hexpand(true);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let bar = gtk::Box::builder().spacing(12).css_classes(["bar"]).build();
+    bar.append(&badged(&back, Button::B));
+    bar.append(&titles);
+    bar.append(&end);
 
     let stack = gtk::Stack::builder()
         .vexpand(true)
         // Or a page would have to be as high as the highest one, also above the touch keyboard.
         .vhomogeneous(false)
+        // Or the widest page would make every page wider than a small screen.
+        .hhomogeneous(false)
         .build();
     let battery = gtk::Label::builder().css_classes(["dim-label"]).build();
     let footer = gtk::Box::builder().spacing(12).css_classes(["bar"]).build();
@@ -501,7 +505,10 @@ pub fn open() {
             .build(),
         room_left: text(""),
         room_right: text(""),
-        start_label: gtk::Label::new(None),
+        start_label: gtk::Label::builder()
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build(),
         blocked: Cell::new(true),
         refuses_adamite: Cell::default(),
         fields: fields(),
@@ -509,9 +516,11 @@ pub fn open() {
             .column_spacing(18)
             .row_spacing(6)
             .build(),
-        offline: gtk::CheckButton::with_label(
-            "Install from this USB stick instead of downloading. Experimental, but works offline.",
-        ),
+        offline: gtk::CheckButton::builder()
+            .child(&text(
+                "Install from this USB stick instead of downloading. Experimental, but works offline.",
+            ))
+            .build(),
         warnings: gtk::Box::new(gtk::Orientation::Vertical, 8),
         start: gtk::Button::builder()
             .css_classes(["destructive-action", "start"])
@@ -1857,9 +1866,10 @@ impl Ui {
             }
             row
         };
-        p.actions
-            .append(&row(&[&p.new, &p.resize, &p.delete, &p.root]));
-        p.actions.append(&row(&[&p.esp, &p.table, &p.undo]));
+        // Short rows, so that the page fits a handheld's screen at 2x scale or more.
+        p.actions.append(&row(&[&p.new, &p.resize, &p.delete]));
+        p.actions.append(&row(&[&p.root, &p.esp]));
+        p.actions.append(&row(&[&p.table, &p.undo]));
         content.append(&p.actions);
         p.card_title.add_css_class("heading");
         p.card.append(&p.card_title);
