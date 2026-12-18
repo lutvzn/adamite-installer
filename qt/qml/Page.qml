@@ -74,6 +74,29 @@ Flickable {
         Label { text: field.about.label; Accessible.ignored: true }
         Field { id: field }
     }
+    component ExportControls: ColumnLayout {
+        id: saving
+        readonly property var exportInfo: page.ui.export
+        readonly property bool asking: !!exportInfo?.prompt
+        Layout.fillWidth: true
+        visible: asking || (exportInfo?.shown ?? false)
+        spacing: 8
+        Button {
+            Layout.alignment: Qt.AlignHCenter
+            visible: !saving.asking
+            name: "SaveExport"
+            label: saving.exportInfo?.label ?? ""
+        }
+        Warning { text: saving.exportInfo?.prompt ?? "" }
+        Label { text: saving.exportInfo?.note ?? "" }
+        RowLayout {
+            Layout.alignment: Qt.AlignHCenter
+            visible: saving.asking
+            spacing: 12
+            Button { name: "CancelExport"; label: "Cancel" }
+            Button { name: "ConfirmExport"; label: "Save to USB"; look: "main" }
+        }
+    }
 
     ColumnLayout {
         id: column
@@ -415,6 +438,7 @@ Flickable {
                 }
             }
             Check { visible: page.ui.canOffline ?? false; name: "Offline"; label: Look.fixed.offline; on: page.ui.offline ?? false }
+            Check { visible: page.ui.canRemember ?? false; name: "RememberWifi"; label: Look.fixed.rememberWifi; on: page.ui.remember ?? false }
             Check { visible: page.ui.canEncrypt ?? false; name: "Encrypt"; label: Look.fixed.encrypt; on: page.ui.encrypt ?? false }
             Rectangle {
                 id: start
@@ -480,6 +504,8 @@ Flickable {
     Component {
         id: installing
         ColumnLayout {
+            id: installingPage
+            readonly property var download: page.ui.download ?? null
             spacing: 24
             Item { Layout.fillHeight: true }
             Label { text: page.ui.doing ?? ""; font { pixelSize: 18; bold: true } }
@@ -490,14 +516,31 @@ Flickable {
                 radius: 4
                 color: Look.button
                 clip: true
+                Accessible.role: Accessible.ProgressBar
+                Accessible.name: installingPage.download?.text ?? page.ui.doing ?? ""
                 Rectangle {
+                    visible: !!installingPage.download
+                    width: parent.width * (installingPage.download?.at ?? 0)
+                    height: 8
+                    radius: 4
+                    color: Look.accent
+                }
+                Rectangle {
+                    visible: !installingPage.download
                     width: parent.width * 0.3
                     height: 8
                     radius: 4
                     color: Look.accent
-                    NumberAnimation on x { from: -0.3 * track.width; to: track.width; duration: 2000; loops: Animation.Infinite }
+                    NumberAnimation on x {
+                        running: !installingPage.download
+                        from: -0.3 * track.width
+                        to: track.width
+                        duration: 2000
+                        loops: Animation.Infinite
+                    }
                 }
             }
+            Label { text: installingPage.download?.text ?? "" }
             Label { text: Look.fixed.wait }
             Item { Layout.fillHeight: true }
         }
@@ -514,6 +557,15 @@ Flickable {
                 Label { text: "Your recovery key"; font.bold: true }
                 Label { text: page.ui.recovery ?? ""; font { family: "monospace"; pixelSize: 20; bold: true } }
                 Label { text: Look.fixed.keepKey }
+            }
+            ExportControls {}
+            Check {
+                visible: !!page.ui.recovery
+                enabled: page.ui.usable.includes(name)
+                opacity: enabled ? 1 : 0.4
+                name: "KeySaved"
+                label: Look.fixed.keySaved
+                on: page.ui.keySaved ?? false
             }
             Button {
                 Layout.alignment: Qt.AlignHCenter
@@ -533,6 +585,7 @@ Flickable {
         ColumnLayout {
             spacing: 12
             Warning { text: page.ui.failure ?? "" }
+            ExportControls {}
             RowLayout {
                 Layout.alignment: Qt.AlignHCenter
                 spacing: 12

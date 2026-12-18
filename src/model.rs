@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::beside::{self, Beside, MIB};
 use crate::disk::{self, Disk, MIN_SIZE, size};
 use crate::editor::{self, Item as Piece, Layout, MIN_PART};
+use crate::export::{self, Destination};
 use crate::install::{self, Choices, Failure, How, Step};
 use crate::keys::{self, Keyboard, What};
 use crate::lists::{self, Group, Item};
@@ -165,6 +166,7 @@ pub enum Id {
     Unlock,
     ShowPassword,
     OwnIds,
+    RememberWifi,
     Offline,
     Encrypt,
     Start,
@@ -172,6 +174,10 @@ pub enum Id {
     Kind(usize),
     CardCancel,
     CardOk,
+    SaveExport,
+    CancelExport,
+    ConfirmExport,
+    KeySaved,
     Restart,
     Again,
     Change,
@@ -325,6 +331,8 @@ pub struct Model {
     layouts: Vec<Group>,
     zones: Vec<Group>,
     online: Option<String>,
+    active_wifi: Option<String>,
+    pub remember_wifi: bool,
     joining: String,
     /// Why the last try didn't connect. Shown until it's online.
     join_failed: String,
@@ -363,9 +371,16 @@ pub struct Model {
     /// Enter stays down when a page opens, and must not press something there.
     enter_down: bool,
     pub doing: String,
+    pub download: Option<(f64, String)>,
     pub failure: String,
     pub log: String,
     pub recovery: String,
+    pub key_saved: bool,
+    pub export_prompt: bool,
+    export_search: u64,
+    export_destination: Option<(Disk, Destination)>,
+    pub saving: bool,
+    pub export_note: String,
     effects: Vec<Effect>,
     send: Sender<Job>,
     jobs: Receiver<Job>,
@@ -436,6 +451,8 @@ impl Model {
             layouts: lists::layouts(),
             zones: lists::time_zones(),
             online: None,
+            active_wifi: None,
+            remember_wifi: false,
             joining: String::new(),
             join_failed: String::new(),
             wifis: Vec::new(),
@@ -466,9 +483,16 @@ impl Model {
             repeats: 0,
             enter_down: false,
             doing: String::new(),
+            download: None,
             failure: String::new(),
             log: String::new(),
             recovery: String::new(),
+            key_saved: false,
+            export_prompt: false,
+            export_search: 0,
+            export_destination: None,
+            saving: false,
+            export_note: String::new(),
             effects: Vec::new(),
             send,
             jobs,
@@ -551,12 +575,14 @@ impl Model {
                     disks.then(disk::list),
                     machine::battery(),
                     pad::touch_and_keyboard(),
+                    network::active_wifi(),
                 )
             },
-            |m, (disks, battery, (touch, keyboard))| {
+            |m, (disks, battery, (touch, keyboard), wifi)| {
                 let mut changed = disks.is_some_and(|d| m.set_disks(d));
                 changed |= (m.battery, m.has_touch, m.has_keyboard) != (battery, touch, keyboard);
                 (m.battery, m.has_touch, m.has_keyboard) = (battery, touch, keyboard);
+                changed |= m.set_active_wifi(wifi);
                 m.quiet(
                     || thread::sleep(Duration::from_secs(2)),
                     |m, ()| {
@@ -574,6 +600,15 @@ impl Model {
             || (network::connected(), network::wifis()),
             |m, (online, wifis)| m.set_wifis(online, wifis),
         );
+    }
+
+    fn set_active_wifi(&mut self, wifi: Option<String>) -> bool {
+        if self.active_wifi == wifi {
+            return false;
+        }
+        self.active_wifi = wifi;
+        self.remember_wifi = false;
+        true
     }
 
     /// The list only changes when the networks do, not their signal.
@@ -657,14 +692,28 @@ impl Model {
             Id::Next => self.is_question() && self.page != Page::Confirm,
             Id::Keyboard => matches!(self.page, Page::User | Page::Network),
             Id::Power => self.is_question(),
+            Id::RememberWifi => self.active_wifi.is_some(),
             Id::Offline => self.can_offline,
             Id::Encrypt => self.has_tpm,
+            Id::SaveExport => {
+                self.disk.is_some()
+                    && (self.page == Page::Failed
+                        || self.page == Page::Done && !self.recovery.is_empty())
+            }
+            Id::KeySaved => self.page == Page::Done && !self.recovery.is_empty(),
             _ => true,
         }
     }
 
     /// Whether it can be used now.
     pub fn can(&self, id: Id) -> bool {
+        if self.saving {
+            return false;
+        }
+        if self.export_prompt {
+            return id == Id::CancelExport
+                || id == Id::ConfirmExport && self.export_destination.is_some();
+        }
         match id {
             Id::Next => match self.page {
                 Page::Welcome => self.looked && self.enough_memory && !self.disks.is_empty(),
@@ -679,6 +728,7 @@ impl Model {
             },
             Id::Connect => self.joining.is_empty(),
             Id::Unlock => !self.unlocking,
+            Id::Restart => self.recovery.is_empty() || self.key_saved,
             Id::Act(act) => self.can_act(act),
             _ => true,
         }
@@ -759,9 +809,24 @@ impl Model {
                     rows.push(vec![field(Field::Uid), field(Field::Gid)]);
                 }
             }
-            Page::Confirm => rows.extend([vec![Id::Offline], vec![Id::Encrypt], vec![Id::Start]]),
-            Page::Done => rows.push(vec![Id::Restart]),
-            Page::Failed => rows.push(vec![Id::Again, Id::Change, Id::TurnOff]),
+            Page::Confirm => rows.extend([
+                vec![Id::Offline],
+                vec![Id::RememberWifi],
+                vec![Id::Encrypt],
+                vec![Id::Start],
+            ]),
+            Page::Done | Page::Failed => {
+                if self.export_prompt {
+                    rows.push(vec![Id::CancelExport, Id::ConfirmExport]);
+                } else {
+                    rows.push(vec![Id::SaveExport]);
+                }
+                if self.page == Page::Done {
+                    rows.extend([vec![Id::KeySaved], vec![Id::Restart]]);
+                } else {
+                    rows.push(vec![Id::Again, Id::Change, Id::TurnOff]);
+                }
+            }
             Page::Welcome | Page::Installing => {}
         }
         for row in &mut rows {
@@ -1422,12 +1487,17 @@ impl Model {
             Id::Unlock => self.unlock(),
             Id::ShowPassword => self.show_password = !self.show_password,
             Id::OwnIds => self.own_ids = !self.own_ids,
+            Id::RememberWifi => self.remember_wifi = !self.remember_wifi,
             Id::Offline => self.offline = !self.offline,
             Id::Encrypt => self.encrypt = !self.encrypt,
             Id::Act(act) => self.act(act),
             Id::Kind(kind) => self.pick_kind(kind),
             Id::CardCancel => self.close_card(),
             Id::CardOk => self.finish_card(),
+            Id::SaveExport => self.find_export_destination(),
+            Id::CancelExport => self.cancel_export(),
+            Id::ConfirmExport => self.save_export(),
+            Id::KeySaved => self.key_saved = !self.key_saved,
             Id::Restart => systemctl("reboot"),
             Id::Again => self.try_again(),
             Id::Change => {
@@ -1706,7 +1776,9 @@ impl Model {
     }
 
     fn escape(&mut self) {
-        if self.power_menu {
+        if self.export_prompt {
+            self.cancel_export();
+        } else if self.power_menu {
             self.close_power();
         } else if self.card.is_some() {
             self.close_card();
@@ -1960,6 +2032,7 @@ impl Model {
     fn go(&mut self, page: Page) {
         self.show_keys(false);
         self.hold(false);
+        self.export_note.clear();
         self.page = page;
         match page {
             // Without the internet, downloading can't work.
@@ -2238,26 +2311,120 @@ impl Model {
             how,
             recovery_key: self.encrypts().then(install::recovery_key),
             unlock,
+            wifi: self.active_wifi.clone().filter(|_| self.remember_wifi),
         };
         self.recovery = choices.recovery_key.clone().unwrap_or_default();
+        self.key_saved = false;
         self.doing.clone_from(&steps[0]);
+        self.download = None;
         self.go(Page::Installing);
         let (send, wake) = (self.send.clone(), self.wake.clone());
         self.wait(
             move || {
-                install::install(&choices, |now: Step| {
-                    let words = steps[now as usize].clone();
-                    let _ = send.send(Box::new(move |m| {
-                        m.announce(&words, false);
-                        m.doing = words;
-                        true
-                    }));
-                    wake();
-                })
+                install::install_with_progress(
+                    &choices,
+                    |now: Step| {
+                        let words = steps[now as usize].clone();
+                        let _ = send.send(Box::new(move |m| {
+                            m.announce(&words, false);
+                            m.doing = words;
+                            m.download = None;
+                            true
+                        }));
+                        wake();
+                    },
+                    |download| {
+                        let download = download_words(download);
+                        let _ = send.send(Box::new(move |m| {
+                            if m.download == download {
+                                return false;
+                            }
+                            m.download = download;
+                            true
+                        }));
+                        wake();
+                    },
+                )
             },
             |m, result| match result {
                 Ok(()) => m.go(Page::Done),
                 Err(failure) => m.show_failure(&failure),
+            },
+        );
+    }
+
+    pub fn export_label(&self) -> &'static str {
+        if self.page == Page::Done {
+            "Save recovery key to USB"
+        } else {
+            "Save log to USB"
+        }
+    }
+
+    pub fn export_warning(&self) -> &'static str {
+        if self.page == Page::Done {
+            SAVE_KEY
+        } else {
+            SAVE_LOG
+        }
+    }
+
+    fn cancel_export(&mut self) {
+        self.export_prompt = false;
+        self.export_destination = None;
+        self.export_note.clear();
+        self.focus = Id::SaveExport;
+    }
+
+    fn find_export_destination(&mut self) {
+        let Some(disk) = self.disk.clone() else {
+            return;
+        };
+        self.export_prompt = true;
+        self.export_search += 1;
+        self.export_note = "Looking for a USB drive…".into();
+        self.focus = Id::CancelExport;
+        self.announce(self.export_warning(), true);
+        let search = self.export_search;
+        self.quiet(
+            move || {
+                let result = export::destination(&disk);
+                (disk, result)
+            },
+            move |m, (disk, result)| {
+                if m.export_search != search || !m.export_prompt {
+                    return false;
+                }
+                m.export_note = match result {
+                    Ok(destination) => {
+                        let description = destination.description();
+                        m.export_destination = Some((disk, destination));
+                        format!("Save to {description}?")
+                    }
+                    Err(why) => why,
+                };
+                m.announce(&m.export_note.clone(), false);
+                true
+            },
+        );
+    }
+
+    fn save_export(&mut self) {
+        let Some((disk, destination)) = self.export_destination.take() else {
+            return;
+        };
+        let key = (self.page == Page::Done).then(|| self.recovery.clone());
+        self.export_prompt = false;
+        self.saving = true;
+        self.export_note = "Saving… Keep the USB drive connected.".into();
+        self.announce(&self.export_note.clone(), false);
+        self.wait(
+            move || export::save_to(&disk, &destination, key.as_deref()),
+            |m, result| {
+                m.saving = false;
+                m.export_note = result.unwrap_or_else(|why| why);
+                m.announce(&m.export_note.clone(), true);
+                m.focus = Id::SaveExport;
             },
         );
     }
@@ -2528,6 +2695,45 @@ mod tests {
         assert_eq!(m.page, Page::Welcome, "it's covered");
         tap(&mut m, Key::Enter);
         assert!(!m.power_menu);
+    }
+
+    #[test]
+    fn wifi_consent_is_only_for_the_active_profile() {
+        let mut m = model();
+        m.page = Page::Confirm;
+        assert!(m.find("RememberWifi").is_none());
+        m.set_active_wifi(Some("a".into()));
+        assert!(!m.remember_wifi);
+        m.press(Id::RememberWifi);
+        m.set_active_wifi(Some("a".into()));
+        assert!(m.remember_wifi);
+        m.set_active_wifi(Some("b".into()));
+        assert!(!m.remember_wifi);
+        m.set_active_wifi(None);
+        assert!(m.find("RememberWifi").is_none());
+    }
+
+    #[test]
+    fn recovery_acknowledgement_and_export_gate_end_page_actions() {
+        let mut m = model();
+        m.page = Page::Done;
+        m.disk = Some(disk(1));
+        assert_eq!(m.find("Restart"), Some(Id::Restart));
+        m.recovery = "key".into();
+        assert!(m.find("Restart").is_none());
+        m.press(Id::KeySaved);
+        assert_eq!(m.find("Restart"), Some(Id::Restart));
+        m.export_prompt = true;
+        assert_eq!(m.rows(), vec![vec![Id::CancelExport]]);
+        tap(&mut m, Key::Escape);
+        assert_eq!(m.focus(), Id::SaveExport);
+        m.saving = true;
+        assert!(m.rows().is_empty());
+        m.page = Page::Failed;
+        assert!(m.rows().is_empty());
+        m.press(Id::Again);
+        m.press(Id::Change);
+        assert_eq!(m.page, Page::Failed);
     }
 
     #[test]

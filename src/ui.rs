@@ -4,8 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use adamite_keyboard::gamepad::{self, Button};
@@ -17,6 +16,7 @@ use crate::beside::{self, Beside, MIB};
 use crate::disk::{self, Disk};
 use crate::disk::{MIN_SIZE, size};
 use crate::editor::{self, Item as Piece, Layout, MIN_PART};
+use crate::export;
 use crate::install::{self, Choices, Failure, How, Step};
 use crate::lists::{self, Group, Item};
 use crate::luks;
@@ -301,11 +301,14 @@ struct Ui {
     summary: gtk::Grid,
     /// Installs from the USB stick instead of downloading. Only where that's possible.
     offline: gtk::CheckButton,
+    remember_wifi: gtk::CheckButton,
+    wifi_uuid: RefCell<Option<String>>,
     /// Only there with a TPM 2.0.
     encrypt: gtk::CheckButton,
     /// Shows the recovery key when it's done.
     recovery: gtk::Label,
     recovery_box: gtk::Box,
+    key_saved: gtk::CheckButton,
     warnings: gtk::Box,
     start: gtk::Button,
     filling: gtk::ProgressBar,
@@ -481,6 +484,11 @@ pub fn open() {
             .row_spacing(6)
             .build(),
         offline: gtk::CheckButton::builder().child(&text(OFFLINE)).build(),
+        remember_wifi: gtk::CheckButton::builder()
+            .child(&text(REMEMBER_WIFI))
+            .visible(false)
+            .build(),
+        wifi_uuid: RefCell::default(),
         encrypt: gtk::CheckButton::builder()
             .child(&text(ENCRYPT))
             .active(true)
@@ -497,6 +505,7 @@ pub fn open() {
             .spacing(8)
             .visible(false)
             .build(),
+        key_saved: gtk::CheckButton::builder().child(&text(KEY_SAVED)).build(),
         warnings: gtk::Box::new(gtk::Orientation::Vertical, 8),
         start: gtk::Button::builder()
             .css_classes(["destructive-action", "start"])
@@ -618,6 +627,11 @@ impl Ui {
         self.recovery_box.append(&heading);
         self.recovery_box.append(&self.recovery);
         self.recovery_box.append(&text(KEEP_KEY));
+        self.recovery_box.append(&self.export_button(true));
+        self.recovery_box.append(&self.key_saved);
+        let restart = self.restart.clone();
+        self.key_saved
+            .connect_toggled(move |check| restart.set_sensitive(check.is_active()));
         done.append(&self.recovery_box);
         self.restart.connect_clicked(|_| systemctl("reboot"));
         done.append(&self.restart);
@@ -816,6 +830,7 @@ impl Ui {
         content.append(&self.warnings);
         content.append(&self.summary);
         content.append(&self.offline);
+        content.append(&self.remember_wifi);
         content.append(&self.encrypt);
         content.append(&badged(&self.start, Button::A));
         page("", &content)
@@ -862,10 +877,105 @@ impl Ui {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
         content.append(&self.failure);
         content.append(&buttons);
+        content.append(&self.export_button(false));
         let log = scrolled(&self.log);
         log.set_min_content_height(160);
         content.append(&log);
         page("", &content)
+    }
+
+    fn export_button(self: &Rc<Self>, key: bool) -> gtk::Button {
+        let button = bar_button(if key {
+            "Save recovery key to USB"
+        } else {
+            "Save log to USB"
+        });
+        let ui = self.clone();
+        button.connect_clicked(move |_| ui.export_dialog(key));
+        button
+    }
+
+    /// Identify the destination before asking for confirmation. Re-check it on the
+    /// worker thread before writing, in case the user has swapped drives.
+    fn export_dialog(self: &Rc<Self>, key: bool) {
+        let Some(target) = self.disk.borrow().clone() else {
+            return;
+        };
+        let status = text("Looking for a USB drive…");
+        let cancel = bar_button("Cancel");
+        let save = bar_button("Save");
+        save.set_sensitive(false);
+        let buttons = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        buttons.append(&cancel);
+        buttons.append(&save);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        content.append(&text(if key { SAVE_KEY } else { SAVE_LOG }));
+        content.append(&status);
+        content.append(&buttons);
+        let dialog = adw::Dialog::builder()
+            .title(if key { "Save recovery key" } else { "Save log" })
+            .child(&content)
+            .content_width(520)
+            .focus_widget(&cancel)
+            .build();
+        dialog.add_css_class("power");
+        cancel.connect_clicked(glib::clone!(
+            #[weak]
+            dialog,
+            move |_| {
+                dialog.close();
+            }
+        ));
+        dialog.present(Some(&self.window));
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let disk = target.clone();
+            let result = wait(move || export::destination(&disk)).await;
+            let destination = match result {
+                Ok(destination) => destination,
+                Err(why) => {
+                    status.set_label(&why);
+                    cancel.set_label("Close");
+                    return;
+                }
+            };
+            status.set_label(&format!("Save to {}?", destination.description()));
+            save.set_sensitive(true);
+            save.connect_clicked(glib::clone!(
+                #[weak]
+                dialog,
+                #[weak]
+                buttons,
+                move |save| {
+                    if !save.is_sensitive() {
+                        return;
+                    }
+                    dialog.set_can_close(false);
+                    buttons.set_sensitive(false);
+                    status.set_label("Saving… Keep the USB drive connected.");
+                    let key = key.then(|| ui.recovery.label().to_string());
+                    let disk = target.clone();
+                    let destination = destination.clone();
+                    let status = status.clone();
+                    let buttons = buttons.clone();
+                    let cancel = cancel.clone();
+                    let save = save.clone();
+                    glib::spawn_future_local(async move {
+                        let result =
+                            wait(move || export::save_to(&disk, &destination, key.as_deref()))
+                                .await;
+                        let message = result.unwrap_or_else(|why| why);
+                        status.set_label(&message);
+                        status.announce(&message, gtk::AccessibleAnnouncementPriority::High);
+                        save.set_visible(false);
+                        cancel.set_label("Close");
+                        buttons.set_sensitive(true);
+                        dialog.set_can_close(true);
+                        cancel.grab_focus();
+                    });
+                }
+            ));
+        });
     }
 
     fn connect_bar(self: &Rc<Self>) {
@@ -1147,14 +1257,24 @@ impl Ui {
         let keys = gtk::EventControllerKey::builder()
             .propagation_phase(gtk::PropagationPhase::Capture)
             .build();
-        let is_enter = |key| matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space);
+        // A failed source check can show Try again before the key is released.
+        // Capture repeats on the window even after the start button loses focus.
+        let held_key = Rc::new(Cell::new(None));
         keys.connect_key_pressed(glib::clone!(
             #[strong]
             ui,
+            #[strong]
+            held_key,
             move |_, key, _, _| {
-                if !is_enter(key) {
+                if held_key.get() == Some(key) {
+                    return glib::Propagation::Stop;
+                }
+                if !ui.start.has_focus()
+                    || !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space)
+                {
                     return glib::Propagation::Proceed;
                 }
+                held_key.set(Some(key));
                 ui.hold(true);
                 glib::Propagation::Stop
             }
@@ -1163,12 +1283,13 @@ impl Ui {
             #[strong]
             ui,
             move |_, key, _, _| {
-                if is_enter(key) {
+                if held_key.get() == Some(key) {
+                    held_key.set(None);
                     ui.hold(false);
                 }
             }
         ));
-        self.start.add_controller(keys);
+        self.window.add_controller(keys);
         // The button lets go of everything if it loses the focus meanwhile.
         self.start.connect_has_focus_notify(glib::clone!(
             #[strong]
@@ -1412,6 +1533,7 @@ impl Ui {
             Page::User => self.fields.full_name.clone().upcast(),
             Page::Size => self.room_scale.clone().upcast(),
             Page::Confirm => self.back.clone().upcast(),
+            Page::Done if self.recovery_box.get_visible() => self.key_saved.clone().upcast(),
             Page::Done => self.restart.clone().upcast(),
             Page::Failed => {
                 let child = self.stack.visible_child();
@@ -1504,7 +1626,14 @@ impl Ui {
                     if matches!(ui.page.get(), Page::Welcome | Page::Network) {
                         ui.look_for_networks();
                     }
-                    ui.show_battery(wait(machine::battery).await);
+                    let (battery, uuid) =
+                        wait(|| (machine::battery(), network::active_wifi())).await;
+                    ui.show_battery(battery);
+                    if *ui.wifi_uuid.borrow() != uuid {
+                        ui.remember_wifi.set_active(false);
+                        ui.remember_wifi.set_visible(uuid.is_some());
+                        ui.wifi_uuid.replace(uuid);
+                    }
                     ui.show_controls();
                     glib::timeout_future_seconds(2).await;
                 }
@@ -2611,6 +2740,11 @@ impl Ui {
             variant: variant.id.clone(),
             time_zone: zone.id.clone(),
             hostname: self.fields.hostname.text().into(),
+            wifi: if self.remember_wifi.is_active() {
+                self.wifi_uuid.borrow().clone()
+            } else {
+                None
+            },
             source: if self.offline.is_active() {
                 install::Source::ThisStick
             } else {
@@ -2624,8 +2758,12 @@ impl Ui {
             .set_label(choices.recovery_key.as_deref().unwrap_or_default());
         self.recovery_box
             .set_visible(choices.recovery_key.is_some());
+        self.key_saved.set_active(false);
+        self.restart.set_sensitive(choices.recovery_key.is_none());
+        self.doing.set_label(&steps[0]);
+        self.moving.set_fraction(0.0);
         self.go(Page::Installing);
-        let step = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(Mutex::new((Step::Checking, None)));
         let ui = self;
         let pulse = glib::timeout_add_local(
             Duration::from_millis(80),
@@ -2633,14 +2771,23 @@ impl Ui {
                 #[strong]
                 ui,
                 #[strong]
-                step,
+                progress,
                 move || {
-                    ui.moving.pulse();
-                    let now = steps[step.load(Ordering::Relaxed).min(steps.len() - 1)].as_str();
+                    let (step, download) = *progress.lock().unwrap();
+                    let measured = download.and_then(download_words);
+                    let now = if let Some((fraction, label)) = &measured {
+                        ui.moving.set_fraction(*fraction);
+                        label.as_str()
+                    } else {
+                        ui.moving.pulse();
+                        steps[step as usize].as_str()
+                    };
                     if ui.doing.label() != now {
                         ui.doing.set_label(now);
-                        ui.doing
-                            .announce(now, gtk::AccessibleAnnouncementPriority::Medium);
+                        if measured.is_none() {
+                            ui.doing
+                                .announce(now, gtk::AccessibleAnnouncementPriority::Medium);
+                        }
                     }
                     glib::ControlFlow::Continue
                 }
@@ -2651,9 +2798,11 @@ impl Ui {
             ui,
             async move {
                 let result = wait(move || {
-                    install::install(&choices, |now: Step| {
-                        step.store(now as usize, Ordering::Relaxed)
-                    })
+                    install::install_with_progress(
+                        &choices,
+                        |step| *progress.lock().unwrap() = (step, None),
+                        |download| progress.lock().unwrap().1 = Some(download),
+                    )
                 })
                 .await;
                 pulse.remove();

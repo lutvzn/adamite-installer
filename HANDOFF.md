@@ -1,5 +1,31 @@
 # adamite-installer: handoff
 
+## Changes for 0.4
+
+- `src/source.rs` checks the image before any partition changes. For a download, Skopeo checks
+  Linux/amd64 and resolves `latest` to a digest. Updates still follow `latest`. For an offline
+  install, the live system is packed first and `sha256sum` checks every referenced OCI blob.
+  The target disk is checked again after preparation. Use `PRETEND=source ./try.sh` to simulate
+  a failure before the disk is changed.
+- When the compressed image fits in `/dev/shm` with 128 MiB to spare and leaves 3 GiB of RAM
+  available, `src/progress.rs` downloads it there with `skopeo copy --preserve-digests`.
+  The progress bar shows bytes saved, average speed and estimated download time. On smaller
+  devices, `bootc` streams the pinned image during installation. Its install commands have no
+  progress fd on this ISO, so the bar pulses and a later network failure can interrupt installation.
+- Confirm offers to keep the active Wi-Fi profile. The box starts unchecked. Changing networks
+  clears it. `src/network.rs` snapshots only that NetworkManager keyfile and installs it with
+  mode 0600 before SELinux relabeling. Secrets held by a desktop agent and external certificate
+  files aren't transferred.
+- On failure, **Save log to USB** exports a summary of recent commands, the failure stage
+  and recognized errors. Only fixed diagnostic strings leave the device. On encrypted installs,
+  **Save recovery key to USB** writes the key in plain text. Restart requires confirmation that
+  the key was saved, whether on USB or by hand.
+- Both exports require one separate, unmounted FAT USB volume. `src/export.rs` checks the
+  confirmed destination again before writing, creates a new file, syncs and unmounts it.
+  Keep the recovery drive separate from the computer.
+
+## Earlier handoff
+
 Status on 2026-12-14: steps 1 to 4 of "Order of work" are done. `build-iso.sh` makes an ISO that starts the
 installer, and it installs Adamite in a VM with only touch, only a controller or only a keyboard. "What the VM
 tests covered" has the details. Nothing has run on real hardware yet.

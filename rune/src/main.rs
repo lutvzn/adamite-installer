@@ -11,8 +11,8 @@ use adamite_installer::model::{
     Act, Effect, Field, Id, Key, Line, List, Model, NetIcon, Segment, Slider,
 };
 use adamite_installer::words::{
-    CONTROLS, ENCRYPT, HOLD, INTRO, KEEP_KEY, KINDS, NO_DISK, NO_WIFI, NOTHING_YET, OFFLINE, Page,
-    TAKE_OUT, WAIT,
+    CONTROLS, ENCRYPT, HOLD, INTRO, KEEP_KEY, KEY_SAVED, KINDS, NO_DISK, NO_WIFI, NOTHING_YET,
+    OFFLINE, Page, REMEMBER_WIFI, TAKE_OUT, WAIT,
 };
 use rune::tok::TextStyle;
 use rune::{
@@ -718,13 +718,23 @@ impl Ui {
             }
             Page::Confirm => self.confirm(),
             Page::Installing => {
-                let moving = el()
-                    .w_frac(0.3)
-                    .h_full()
-                    .radius(4.0)
-                    .fill(*ACCENT)
-                    .looping(LoopSpec::slide(2.0, [-1.0, 0.0], [3.4, 0.0]));
-                let track = el().w_full().h(8.0).clip_rounded(4.0).fill(*BUTTON);
+                let fill = el().h_full().radius(4.0).fill(*ACCENT);
+                let track = el()
+                    .w_full()
+                    .h(8.0)
+                    .clip_rounded(4.0)
+                    .fill(*BUTTON)
+                    .role("progressbar");
+                let track = match &m.download {
+                    Some((at, text)) => track
+                        .label(text.as_str())
+                        .range_value(at * 100.0, 0.0, 100.0)
+                        .child(fill.w_frac(*at as f32)),
+                    None => track.label(m.doing.as_str()).child(
+                        fill.w_frac(0.3)
+                            .looping(LoopSpec::slide(2.0, [-1.0, 0.0], [3.4, 0.0])),
+                    ),
+                };
                 vec![
                     col()
                         .w_full()
@@ -732,7 +742,8 @@ impl Ui {
                         .justify_center()
                         .gap(24.0)
                         .child(words(&m.doing, 18.0, 700.0, *TEXT))
-                        .child(track.child(moving))
+                        .child(track)
+                        .children(m.download.as_ref().map(|(_, text)| plain(text)))
                         .child(plain(WAIT)),
                 ]
             }
@@ -761,6 +772,8 @@ impl Ui {
                         .gap(24.0)
                         .child(plain(TAKE_OUT))
                         .children(key)
+                        .children(self.export_controls())
+                        .children(self.check(Id::KeySaved, KEY_SAVED, m.key_saved))
                         .child(
                             self.button(Id::Restart, "Restart", Look::Main)
                                 .min_w(260.0)
@@ -770,6 +783,7 @@ impl Ui {
             }
             Page::Failed => vec![
                 warning(&m.failure),
+                self.export_controls().unwrap_or_else(el),
                 row()
                     .w_full()
                     .center()
@@ -792,6 +806,31 @@ impl Ui {
                     ),
             ],
         }
+    }
+
+    fn export_controls(&self) -> Option<El> {
+        let m = &self.model;
+        if !m.export_prompt && !m.shows(Id::SaveExport) {
+            return None;
+        }
+        let buttons = row().center().gap(12.0);
+        let controls = col().w_full().gap(8.0);
+        let note = (!m.export_note.is_empty()).then(|| plain(&m.export_note));
+        let controls = if m.export_prompt {
+            controls
+                .child(warning(m.export_warning()))
+                .children(note)
+                .child(
+                    buttons
+                        .child(self.button(Id::CancelExport, "Cancel", Look::Plain))
+                        .child(self.button(Id::ConfirmExport, "Save to USB", Look::Main)),
+                )
+        } else {
+            controls
+                .child(buttons.child(self.button(Id::SaveExport, m.export_label(), Look::Plain)))
+                .children(note)
+        };
+        Some(controls)
     }
 
     fn lists(&self, first: List, second: List) -> El {
@@ -985,6 +1024,7 @@ impl Ui {
                 .children(summary),
         );
         parts.extend(self.check(Id::Offline, OFFLINE, m.offline));
+        parts.extend(self.check(Id::RememberWifi, REMEMBER_WIFI, m.remember_wifi));
         parts.extend(self.check(Id::Encrypt, ENCRYPT, m.encrypt));
 
         // Fills the button while it's held.

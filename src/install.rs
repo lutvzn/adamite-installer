@@ -4,7 +4,7 @@ use crate::{
     beside::{self, Beside, MIB},
     disk::Disk,
     editor::{Layout, Op},
-    luks,
+    luks, network, progress, source,
     user::User,
 };
 use std::{
@@ -15,11 +15,11 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-const DOWNLOAD: &str = "docker://ghcr.io/lutvzn/adamite:latest";
+pub(crate) const DOWNLOAD: &str = "docker://ghcr.io/lutvzn/adamite:latest";
 const UPDATES: &str = "ghcr.io/lutvzn/adamite:latest";
 /// Packs the live system the ISO starts, which is Adamite's image, into PACKED. Comes with the image.
-const PACK: &str = "/usr/libexec/adamite-live-image";
-const PACKED: &str = "oci:/run/adamite-live-image:adamite";
+pub(crate) const PACK: &str = "/usr/libexec/adamite-live-image";
+pub(crate) const PACKED: &str = "oci:/run/adamite-live-image:adamite";
 const TARGET: &str = "/run/adamite-target";
 pub const LOG: &str = "/run/adamite-installer.log";
 
@@ -33,6 +33,8 @@ pub struct Choices {
     pub time_zone: String,
     /// The name of the device.
     pub hostname: String,
+    /// The active NetworkManager profile UUID, only if the user chose to keep it.
+    pub wifi: Option<String>,
     pub source: Source,
     pub how: How,
     /// Encrypts Adamite's partition, which this device's TPM unlocks, or else this key. None doesn't.
@@ -77,22 +79,34 @@ pub struct Failure {
     pub disk_changed: bool,
 }
 
-pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), Failure> {
+pub fn install(choices: &Choices, on_step: impl FnMut(Step)) -> Result<(), Failure> {
+    install_with_progress(choices, on_step, |_| {})
+}
+
+pub fn install_with_progress(
+    choices: &Choices,
+    mut on_step: impl FnMut(Step),
+    mut on_download: impl FnMut(progress::Download),
+) -> Result<(), Failure> {
     let mut reached = Step::Checking;
     let result = stay_awake().and_then(|_awake| {
-        run(choices, &mut |step| {
-            reached = step;
-            on_step(step);
-        })
+        run(
+            choices,
+            &mut |step| {
+                reached = step;
+                on_step(step);
+            },
+            &mut on_download,
+        )
     });
     result.map_err(|details| {
         eprintln!("{reached:?}: {details}");
-        log(&format!("\nFAILED: {details}"));
+        log(&format!("\nFailure stage: {reached:?}\nFAILED: {details}"));
         // So that trying again doesn't find the disk in use.
         let _ = unmount();
         Failure {
             reason: match reached {
-                // Nothing has run yet, so this is already in plain words.
+                // The disk hasn't been changed yet.
                 Step::Checking => details,
                 // ntfsresize is safe to stop, but the partition table may already have changed.
                 Step::MakingRoom => match &choices.how {
@@ -107,8 +121,7 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
                     _ => format!("Adamite's partition couldn't be made. ({details})"),
                 },
                 Step::Copying => match choices.source {
-                    Source::Download => "Downloading Adamite to the disk didn't work. Check the internet \
-                                         connection, and that the disk is still plugged in."
+                    Source::Download => "Installing the downloaded image failed. Check the disk and the internet connection."
                         .into(),
                     Source::ThisStick => "Copying Adamite from this USB stick didn't work. This way is \
                                           experimental and needs about 4 GB of free memory. Try downloading \
@@ -116,7 +129,7 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
                         .into(),
                 },
                 Step::SettingUp => {
-                    "Adamite was copied, but setting up your user didn't work.".into()
+                    "Adamite was copied, but setting up the installed system failed.".into()
                 }
                 Step::Finishing => {
                     "Adamite was copied, but the disk couldn't be closed properly.".into()
@@ -127,9 +140,14 @@ pub fn install(choices: &Choices, mut on_step: impl FnMut(Step)) -> Result<(), F
     })
 }
 
-fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> {
+fn run(
+    choices: &Choices,
+    on_step: &mut impl FnMut(Step),
+    on_download: &mut impl FnMut(progress::Download),
+) -> Result<(), String> {
     on_step(Step::Checking);
     File::create(LOG).map_err(|e| format!("{LOG}: {e}"))?;
+    log(&format!("Installation source: {:?}", choices.source));
     choices.user.check()?;
     check_hostname(&choices.hostname)?;
     check_layout(&choices.layout, &choices.variant)?;
@@ -148,6 +166,11 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             "This device isn't connected to the internet. Connect it on the Internet page and try again.".into(),
         );
     }
+    // Packing the live system can take minutes. Check the disk again *after* that,
+    // before making room, formatting or handing it to bootc.
+    let prepared = source::prepare(choices.source, on_download)?;
+    let source = prepared.reference.as_str();
+    let wifi = choices.wifi.as_deref().map(network::profile).transpose()?;
     if !choices.disk.is_unchanged()? {
         return Err(
             "The disk isn't there any more, or something on it changed. Choose it again.".into(),
@@ -219,20 +242,11 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             return Err(beside::why_not(&said.1));
         }
     }
-    let source = || -> Result<&str, String> {
-        Ok(match choices.source {
-            Source::Download => DOWNLOAD,
-            Source::ThisStick => {
-                command(PACK, &[], None)?;
-                PACKED
-            }
-        })
-    };
     fs::create_dir_all(TARGET).map_err(|e| format!("{TARGET}: {e}"))?;
     match &choices.how {
         How::Erase if choices.recovery_key.is_none() => {
             on_step(Step::Copying);
-            command("bootc", &bootc_args(&choices.disk.path(), source()?), None)?;
+            command("bootc", &bootc_args(&choices.disk.path(), source), None)?;
             on_step(Step::SettingUp);
             // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
             command("mount", &[&choices.disk.partition(3), TARGET], None)?;
@@ -292,7 +306,6 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
             } else {
                 other_systems(Path::new(&efi), &fs_uuid(&esp)?, None)
             };
-            let source = source()?;
             let args = beside_args(source, luks.as_deref());
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             if own_esp {
@@ -342,6 +355,10 @@ fn run(choices: &Choices, on_step: &mut impl FnMut(Step)) -> Result<(), String> 
     // /var is shared between all versions of the system, so it isn't part of this one.
     let var = format!("{TARGET}/ostree/deploy/default/var");
     command("mount", &["--bind", &var, text(&root.join("var"))?], None)?;
+    if let Some(profile) = wifi {
+        // configure relabels /etc with the installed system's SELinux policy.
+        profile.install(&root)?;
+    }
     configure(&root, choices)?;
 
     on_step(Step::Finishing);
@@ -1068,7 +1085,7 @@ fn output(program: &str, args: &[&str]) -> Result<(bool, String), String> {
 }
 
 /// Runs a program and adds what it prints to the log. What goes to its input is never logged.
-fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<(), String> {
+pub(crate) fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<(), String> {
     let error = |e: std::io::Error| format!("{program}: {e}");
     let mut log = OpenOptions::new()
         .append(true)

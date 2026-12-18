@@ -20,6 +20,11 @@ pub const TAKE_OUT: &str = "Press Restart, and take out the USB stick as soon as
 pub const KEEP_KEY: &str = "Write it down or take a photo of it, and keep it somewhere safe. Adamite asks for it when the TPM \
      chip doesn't unlock the disk, for example after a firmware update or in another device. Without \
      it, your files are lost then.";
+pub const KEY_SAVED: &str = "I’ve saved my recovery key somewhere safe.";
+pub const SAVE_KEY: &str = "The recovery key will be saved as plain text. Anyone with this file can unlock your disk. Keep the drive safe.";
+pub const SAVE_LOG: &str = "The log includes installation steps and known errors. It leaves out passwords, recovery keys and device identifiers.";
+pub const REMEMBER_WIFI: &str =
+    "Save the current Wi-Fi connection and its password in Adamite and reconnect automatically.";
 pub const NOTHING_YET: &str = "Nothing has been installed. You can start again at any time.";
 pub const OFFLINE: &str =
     "Install from this USB stick instead of downloading. Experimental, but works offline.";
@@ -335,12 +340,37 @@ pub fn step_words(how: &How) -> [String; 5] {
         How::Beside(_) | How::Manual(_) => "Copying Adamite",
     };
     [
-        "Checking the disk".into(),
+        "Checking the installation source and disk".into(),
         making_room,
         copying.into(),
         "Setting up your user".into(),
         "Finishing".into(),
     ]
+}
+
+/// These numbers describe the download alone. Other installation steps have no known total.
+pub fn download_words(download: crate::progress::Download) -> Option<(f64, String)> {
+    let (done, total) = (download.done, download.total);
+    if total == 0 || done > total {
+        return None;
+    }
+    let fraction = done as f64 / total as f64;
+    let percent = (100 * u128::from(done)) / u128::from(total);
+    let mut label = format!(
+        "Downloading Adamite: {percent}% ({} of {})",
+        size(done),
+        size(total)
+    );
+    if let Some(speed) = download.bytes_per_second.filter(|s| *s > 0) {
+        let seconds = (total - done).div_ceil(speed);
+        label.push_str(&format!(" · {:.1} MB/s", speed as f64 / 1e6));
+        if seconds >= 60 {
+            label.push_str(&format!(" · about {} min left", seconds.div_ceil(60)));
+        } else if seconds > 0 {
+            label.push_str(&format!(" · about {seconds} s left"));
+        }
+    }
+    Some((fraction, label))
 }
 
 /// A class for the list, and the same color for the bar.
@@ -439,6 +469,25 @@ pub fn wifi_words(wifi: &Wifi, connected: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_shows_measured_downloads() {
+        let download = |done, total, bytes_per_second| {
+            download_words(crate::progress::Download {
+                done,
+                total,
+                bytes_per_second,
+            })
+        };
+        assert_eq!(download(0, 0, None), None);
+        assert_eq!(download(11, 10, None), None);
+        let (fraction, words) = download(100_000_000, 400_000_000, Some(5_000_000)).unwrap();
+        assert_eq!(fraction, 0.25);
+        assert!(
+            words.contains("25%") && words.contains("5.0 MB/s") && words.contains("1 min left")
+        );
+        assert!(!download(9999, 10000, Some(0)).unwrap().1.contains("100%"));
+    }
 
     #[test]
     fn pages_in_order() {

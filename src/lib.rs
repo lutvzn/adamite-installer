@@ -3,6 +3,7 @@
 pub mod beside;
 pub mod disk;
 pub mod editor;
+pub mod export;
 pub mod icons;
 pub mod install;
 pub mod keys;
@@ -12,6 +13,8 @@ pub mod machine;
 pub mod model;
 pub mod network;
 pub mod pad;
+pub mod progress;
+mod source;
 #[cfg(feature = "gtk")]
 pub mod ui;
 pub mod user;

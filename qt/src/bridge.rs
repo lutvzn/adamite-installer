@@ -9,8 +9,8 @@ use adamite_installer::model::{
     Act, Effect, Field, Id, Key, Line, List, Model, NetIcon, Segment, Slider,
 };
 use adamite_installer::words::{
-    CONTROLS, ENCRYPT, INTRO, KEEP_KEY, KINDS, NO_DISK, NO_WIFI, NOTHING_YET, OFFLINE, Page,
-    TAKE_OUT, WAIT,
+    CONTROLS, ENCRYPT, INTRO, KEEP_KEY, KEY_SAVED, KINDS, NO_DISK, NO_WIFI, NOTHING_YET, OFFLINE,
+    Page, REMEMBER_WIFI, TAKE_OUT, WAIT,
 };
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -181,6 +181,7 @@ impl qobject::App {
             "intro": INTRO, "wait": WAIT, "takeOut": TAKE_OUT, "keepKey": KEEP_KEY,
             "nothingYet": NOTHING_YET, "noWifi": NO_WIFI, "noDisk": NO_DISK,
             "offline": OFFLINE, "encrypt": ENCRYPT,
+            "rememberWifi": REMEMBER_WIFI, "keySaved": KEY_SAVED,
         });
         QString::from(&fixed.to_string())
     }
@@ -318,6 +319,13 @@ fn draw(m: &Model, lists: &mut HashMap<&'static str, (Vec<Line>, usize)>) -> Val
         shown.insert((*name).into(), about);
     }
     let usable: Vec<String> = m.rows().into_iter().flatten().map(Id::name).collect();
+    let export = || {
+        json!({
+            "shown": m.shows(Id::SaveExport), "label": m.export_label(),
+            "prompt": if m.export_prompt { m.export_warning() } else { "" },
+            "note": m.export_note,
+        })
+    };
     let mut ui = json!({
         "page": m.page.name(), "title": m.page.title(), "about": m.page.about(),
         "progress": m.progress(), "battery": m.battery_label(),
@@ -369,11 +377,15 @@ fn draw(m: &Model, lists: &mut HashMap<&'static str, (Vec<Line>, usize)>) -> Val
             "warnings": m.warnings(), "summary": m.summary(), "start": m.start_label(),
             "offline": m.offline, "encrypt": m.encrypt, "holding": m.holding,
             "canOffline": m.shows(Id::Offline), "canEncrypt": m.shows(Id::Encrypt),
+            "canRemember": m.shows(Id::RememberWifi), "remember": m.remember_wifi,
         }),
-        Page::Installing => json!({"doing": m.doing}),
-        Page::Done => json!({"recovery": m.recovery}),
+        Page::Installing => json!({
+            "doing": m.doing,
+            "download": m.download.as_ref().map(|(at, text)| json!({"at": at, "text": text})),
+        }),
+        Page::Done => json!({"recovery": m.recovery, "keySaved": m.key_saved, "export": export()}),
         Page::Keyboard | Page::TimeZone => json!({}),
-        Page::Failed => json!({"failure": m.failure, "log": m.log}),
+        Page::Failed => json!({"failure": m.failure, "log": m.log, "export": export()}),
     };
     let keys = m.keys_open.then(|| {
         let here = m.keys.here().filter(|_| m.has_pad && m.ring);

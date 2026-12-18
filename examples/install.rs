@@ -52,6 +52,7 @@ fn main() {
         variant: String::new(),
         time_zone: time_zone.clone(),
         hostname: "adamite".into(),
+        wifi: None,
         // ENCRYPT=1 encrypts it, with a TPM if the VM has one.
         recovery_key: env::var_os("ENCRYPT").map(|_| recovery_key()),
         // The test VM has no network.
