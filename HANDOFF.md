@@ -47,7 +47,8 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 - **The first version doesn't encrypt.** See "Encryption".
 - **Fedora's installer stays in the boot menu,** for dual boot, encryption and anything unusual.
 - **License: AGPL 3.0 only,** like adamite-greeter, whose code it uses.
-- **No Qt, and no dependencies beyond GTK and libadwaita** without a reason written down here.
+- **No dependencies beyond GTK and libadwaita** without a reason written down here. The ISO has the GTK
+  version. The ones in `rune/` and `qt/` are there to compare toolkits, see "The other two windows".
 
 ## First version
 
@@ -312,6 +313,7 @@ Everything builds in a container, from `Containerfile.dev`. Adamite itself has n
 |---|---|
 | `./try.sh` | Opens the installer in a window, with pretend disks and a pretend `bootc` (`pretend.sh`). `PRETEND=fail`, `none` or `key` shows what happens if something is wrong |
 | `./build-iso.sh IN.iso OUT.iso` | Puts the installer on an ISO made by Adamite's `build-iso.sh` |
+| `./bench.sh` | Compares the GTK, Rune and Qt versions, with pretend disks. It takes about 10 minutes |
 | `vm/vm.sh` | Starts an ISO or the installed system in a VM without a network, and presses, taps and looks. Its first lines explain it |
 
 The checks, which need `./try.sh` once for the container:
@@ -332,11 +334,62 @@ mkdir /run/t && cd /run/t && tar -xf /dev/disk/by-id/virtio-share
 echo 'a password' | ./install target ana 'Ana Souza' br America/Sao_Paulo
 ```
 
-The only crates besides GTK's and libadwaita's are `serde_json`, for the output of `lsblk`, and our own
-`adamite-keyboard`.
+The only crates besides GTK's and libadwaita's are `serde_json`, for the output of `lsblk`, our own
+`adamite-keyboard`, and `unicode-normalization`, which takes the accents off a suggested username. glib did that,
+but the other two windows don't have it.
 
 `build-iso.sh` should become part of the one in the Adamite repository, so that the ISO is only written once. The
 installed system doesn't need the installer.
+
+## The other two windows
+
+`rune/` and `qt/` are the same installer with [Rune](https://github.com/anomalyco/rune) and with Qt 6, to compare
+them with GTK. They aren't on the ISO. Each is a crate of its own, so neither adds anything to the GTK version.
+
+- **What they do is in `src/model.rs`,** which knows no toolkit: the pages, the focus, the keys, and when the
+  installation starts. Both windows only draw it and pass on what's pressed. `src/ui.rs` still has its own version
+  of that, but they share the words (`src/words.rs`) and everything that touches a disk.
+- **Qt needs QML** for what it looks like (`qt/qml/`). The rest of it is Rust, through `cxx-qt`.
+- **Rune has had no release,** so `rune/Cargo.toml` names a commit.
+- `src/pad.rs` and `src/keys.rs` repeat what `adamite-keyboard` does, because that one needs GTK.
+- They keep passwords in normal memory, which can be swapped out. GTK's password fields use memory that can't.
+
+`./bench.sh` builds and measures all three. On 17 December 2026, on an i7-13620H with a
+1920x1080 screen at 120 Hz, without a graphics card, with its Intel one, and with its NVIDIA one (RTX 4060 Laptop,
+NVIDIA's own driver, `GPU=/dev/dri/renderD129`):
+
+| | GTK | Rune | Qt |
+|---|---|---|---|
+| Start (ms) | 122 / 114 / 114 | 25 / 15 / 16 | 73 / 116 / 166 |
+| Start, nothing cached (ms) | 254 / 238 / 237 | 53 / 53 / 51 | 230 / 269 / 313 |
+| Start, no saved shaders (ms) | 120 / 117 / 112 | 29 / 22 / 15 | 82 / 147 / 239 |
+| Key to picture (ms) | 22 / 10 / 12 | 0.7 / 0.4 / 0.7 | 1.9 / 2.9 / 4.2 |
+| Memory on the first page (MB) | 67 / 53 / 53 | 48 / 35 / 36 | 83 / 105 / 130 |
+| One processor core while installing (%) | 32 / 4 / 5 | 8 / 8 / 8 | 4 / 12 / 20 |
+| Touch keyboard sliding (pictures a second) | 126 / 124 / 76 | 124 / 123 / 99 | 59 / 134 / 132 |
+| The same on a 4K screen | 90 / 97 / 22 | 106 / 87 / 75 | 57 / 133 / 132 |
+| Progress bar (pictures a second) | 124 / 124 / 124 | 114 / 114 / 114 | 63 / 124 / 124 |
+| Program (MB) | 1.3 | 30.3 | 3.0 |
+
+With `HZ=1000`, where the toolkits are the limit instead of the screen, measured once:
+
+| Pictures a second | GTK | Rune | Qt |
+|---|---|---|---|
+| Touch keyboard sliding | 383 / 479 / 150 | 589 / 304 / 184 | 60 / 951 / 964 |
+| Progress bar | 950 / 971 / 968 | 666 / 661 / 659 | 63 / 964 / 960 |
+
+**What draws the windows:** GTK and Rune draw on the processor, also where there's a graphics card. Getting a
+card ready took GTK 0.2 to 0.6 s longer, and Rune up to four times the memory. What it costs is that the touch
+keyboard slides less smoothly on an NVIDIA card, most of all at 4K. `GSK_RENDERER=vulkan` and `RUNE_CPU_FIRST=auto`
+bring the card back. Qt only draws on the processor without a card, because it stops at 60 pictures a second there.
+
+The USB stick has no saved shaders when it starts. `bench.sh` doesn't measure that, nor 4K; the
+first was done by deleting `~/.cache` before every start.
+
+Rune's release build takes over 4 minutes after any change, GTK's and Qt's less than one.
+
+Only a keyboard was tried on these two, with pretend disks. Touch, a controller, a screen reader and a real
+installation weren't.
 
 ## Tests it has to pass
 

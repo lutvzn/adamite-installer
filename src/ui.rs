@@ -14,78 +14,16 @@ use adw::prelude::*;
 use gtk::{DirectionType, gdk, gio, glib, pango};
 
 use crate::beside::{self, Beside, MIB};
-use crate::disk::{self, Disk, Kind};
+use crate::disk::{self, Disk};
 use crate::disk::{MIN_SIZE, size};
-use crate::editor::{self, Fs, Item as Piece, Layout, MIN_PART};
+use crate::editor::{self, Item as Piece, Layout, MIN_PART};
 use crate::install::{self, Choices, Failure, How, Step};
 use crate::lists::{self, Group, Item};
 use crate::luks;
 use crate::machine;
 use crate::network::{self, Wifi};
 use crate::user::{self, User};
-
-/// How long the last button has to be held. A stray tap must not erase a disk.
-const HOLD: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page {
-    Welcome,
-    Network,
-    Keyboard,
-    TimeZone,
-    Disk,
-    Space,
-    /// Partitioning by hand, after Space. Not counted as a question of its own.
-    Partitions,
-    /// How much room Adamite gets next to Windows, after Space. Not counted either.
-    Size,
-    User,
-    Confirm,
-    Installing,
-    Done,
-    Failed,
-}
-
-impl Page {
-    /// The questions, in their order.
-    const QUESTIONS: [Self; 8] = [
-        Self::Welcome,
-        Self::Network,
-        Self::Keyboard,
-        Self::TimeZone,
-        Self::Disk,
-        Self::Space,
-        Self::User,
-        Self::Confirm,
-    ];
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Welcome => "Install Adamite",
-            Self::Network => "Internet",
-            Self::Keyboard => "Physical keyboard",
-            Self::TimeZone => "Time zone",
-            Self::Disk => "Disk",
-            Self::Space => "Where to install",
-            Self::Partitions => "Partitions",
-            Self::Size => "Room for Adamite",
-            Self::User => "Your user",
-            Self::Confirm => "Ready to install",
-            Self::Installing => "Installing Adamite",
-            Self::Done => "Adamite is installed",
-            Self::Failed => "Adamite wasn't installed",
-        }
-    }
-
-    fn name(self) -> String {
-        format!("{self:?}")
-    }
-
-    fn step(self, by: isize) -> Option<Self> {
-        let here = Self::QUESTIONS.iter().position(|page| *page == self)?;
-        Self::QUESTIONS.get(here.checked_add_signed(by)?).copied()
-    }
-}
+use crate::words::*;
 
 /// Two lists side by side. What is chosen in the first decides what the second has.
 struct Lists {
@@ -231,24 +169,6 @@ struct Parts {
     cancel: gtk::Button,
     editing: Cell<Option<Edit>>,
 }
-
-#[derive(Clone, Copy)]
-enum Edit {
-    /// In the free space that starts here.
-    Create(u64),
-    /// The partition at this index.
-    Resize(usize),
-}
-
-/// What a new partition can be: its name, its filesystem (None for Adamite's), and whether it's for EFI.
-const KINDS: [(&str, Option<Fs>, bool); 6] = [
-    ("Adamite", None, false),
-    ("EFI", Some(Fs::Fat), true),
-    ("btrfs", Some(Fs::Btrfs), false),
-    ("ext4", Some(Fs::Ext4), false),
-    ("FAT", Some(Fs::Fat), false),
-    ("NTFS", Some(Fs::Ntfs), false),
-];
 
 fn parts() -> Parts {
     let button = |label: &str| gtk::Button::builder().label(label).build();
@@ -497,7 +417,7 @@ pub fn open() {
         join_label: text(""),
         wifi_list: {
             let list = list("Wi-Fi network");
-            let none = text("No Wi-Fi networks found. Connect a cable, or go on without the internet.");
+            let none = text(NO_WIFI);
             none.add_css_class("dim-label");
             none.set_margin_top(12);
             none.set_margin_bottom(12);
@@ -514,9 +434,7 @@ pub fn open() {
         layouts: Lists::new(lists::layouts(), ["Layout", "Variant"]),
         zones: Lists::new(lists::time_zones(), ["Region", "City"]),
         disk_list: list("Disk"),
-        no_disks: text(
-            "No disk that Adamite can use. It needs one with at least 32 GB that can be erased.",
-        ),
+        no_disks: text(NO_DISK),
         disks: RefCell::default(),
         disk: RefCell::default(),
         space_list: list("Where to install"),
@@ -562,16 +480,9 @@ pub fn open() {
             .column_spacing(18)
             .row_spacing(6)
             .build(),
-        offline: gtk::CheckButton::builder()
-            .child(&text(
-                "Install from this USB stick instead of downloading. Experimental, but works offline.",
-            ))
-            .build(),
+        offline: gtk::CheckButton::builder().child(&text(OFFLINE)).build(),
         encrypt: gtk::CheckButton::builder()
-            .child(&text(
-                "Encrypt Adamite. This device's TPM chip unlocks it when it starts, so nobody who takes the \
-                 disk out can read your files. You get a recovery key at the end.",
-            ))
+            .child(&text(ENCRYPT))
             .active(true)
             .visible(false)
             .build(),
@@ -640,29 +551,17 @@ impl Ui {
         add(Page::Network, &self.network_page());
         add(
             Page::Keyboard,
-            &page(
-                "Only for a keyboard that you connect or that's built in. The touch keyboard doesn't change.",
-                &self.layouts.place,
-            ),
+            &page(Page::Keyboard.about(), &self.layouts.place),
         );
         add(
             Page::TimeZone,
-            &page(
-                "Choose a city near you, with the same time.",
-                &self.zones.place,
-            ),
+            &page(Page::TimeZone.about(), &self.zones.place),
         );
 
         let disks = gtk::Box::new(gtk::Orientation::Vertical, 12);
         disks.append(&self.no_disks);
         disks.append(&scrolled(&self.disk_list));
-        add(
-            Page::Disk,
-            &page(
-                "Choose the disk for Adamite. Next, you choose whether it's erased.",
-                &disks,
-            ),
-        );
+        add(Page::Disk, &page(Page::Disk.about(), &disks));
 
         let space = gtk::Box::new(gtk::Orientation::Vertical, 12);
         self.space_note.add_css_class("dim-label");
@@ -685,13 +584,7 @@ impl Ui {
         space.append(&self.locked_list);
         space.append(&self.unlock_box);
         space.append(&scrolled(&self.space_list));
-        add(
-            Page::Space,
-            &page(
-                "Install Adamite next to what's on the disk, erase it all, or change the partitions yourself.",
-                &space,
-            ),
-        );
+        add(Page::Space, &page(Page::Space.about(), &space));
 
         add(Page::Partitions, &self.parts_page());
         add(Page::Size, &self.size_page());
@@ -707,9 +600,7 @@ impl Ui {
         self.doing.add_css_class("title-4");
         installing.append(&self.doing);
         installing.append(&self.moving);
-        installing.append(&text(
-            "This takes a few minutes. Don't turn off the device or take out the USB stick.",
-        ));
+        installing.append(&text(WAIT));
         add(Page::Installing, &page("", &installing));
 
         let done = gtk::Box::builder()
@@ -718,10 +609,7 @@ impl Ui {
             .valign(gtk::Align::Center)
             .vexpand(true)
             .build();
-        done.append(&text(
-            "Press Restart, and take out the USB stick as soon as the screen turns black. Next to another \
-             system, choose it or Adamite in the menu that shows when the device starts.",
-        ));
+        done.append(&text(TAKE_OUT));
         let heading = gtk::Label::builder()
             .label("Your recovery key")
             .xalign(0.0)
@@ -729,11 +617,7 @@ impl Ui {
             .build();
         self.recovery_box.append(&heading);
         self.recovery_box.append(&self.recovery);
-        self.recovery_box.append(&text(
-            "Write it down or take a photo of it, and keep it somewhere safe. Adamite asks for it when the TPM \
-             chip doesn't unlock the disk, for example after a firmware update or in another device. Without \
-             it, your files are lost then.",
-        ));
+        self.recovery_box.append(&text(KEEP_KEY));
         done.append(&self.recovery_box);
         self.restart.connect_clicked(|_| systemctl("reboot"));
         done.append(&self.restart);
@@ -764,32 +648,16 @@ impl Ui {
                 .css_classes(["wordmark"])
                 .build(),
         );
-        content.append(&text(
-            "This installs Adamite on this device: on a whole disk, or next to the system that's on it. \
-             Nothing changes before you have answered a few questions and confirmed the last one.",
-        ));
+        content.append(&text(INTRO));
         content.append(&self.problems);
         let controls = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .css_classes(["card", "controls"])
             .build();
-        for (class, name, how) in [
-            (
-                "touch",
-                "Touch",
-                "Tap what you want. A keyboard opens for typing.",
-            ),
-            (
-                "controller",
-                "Controller",
-                "Move with the D-pad, choose with A, go back with B.",
-            ),
-            (
-                "physical",
-                "Keyboard",
-                "Move with Tab and the arrow keys, choose with Enter.",
-            ),
-        ] {
+        for (class, [name, how]) in ["touch", "controller", "physical"]
+            .into_iter()
+            .zip(CONTROLS)
+        {
             let row = gtk::Box::builder()
                 .spacing(14)
                 .css_classes(["control", class])
@@ -872,11 +740,7 @@ impl Ui {
         content.append(&networks);
         content.append(&scrolled(&self.wifi_list));
         content.append(&self.join_box);
-        page(
-            "Connecting is recommended, but not necessary. With the internet, the newest Adamite is downloaded \
-             while installing. Without it, Adamite is copied from this USB stick instead.",
-            &content,
-        )
+        page(Page::Network.about(), &content)
     }
 
     fn show_network(&self, icon: &str, title: &str, detail: &str) {
@@ -1444,7 +1308,7 @@ impl Ui {
             .halign(gtk::Align::Center)
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
-        let nothing = text("Nothing has been installed. You can start again at any time.");
+        let nothing = text(NOTHING_YET);
         nothing.set_halign(gtk::Align::Center);
         content.append(&nothing);
         content.append(&choices);
@@ -1873,7 +1737,10 @@ impl Ui {
                         How::Beside(way) => ui.spent(way),
                         _ => 0,
                     };
-                    ui.space_list.append(&how_row(&disk, how, spent));
+                    ui.space_list.append(&{
+                        let (title, about) = how_words(&disk, how, spent);
+                        how_row_words(&title, &about)
+                    });
                 }
                 let chosen = ui.how.borrow().clone();
                 let row = hows.iter().position(|h| match (h, chosen.as_ref()) {
@@ -2013,10 +1880,7 @@ impl Ui {
             ui,
             move |_, cr, width, height| ui.draw_room(cr, f64::from(width), f64::from(height))
         ));
-        page(
-            "Move the slider to choose how much room Adamite gets. The rest stays as it is.",
-            &content,
-        )
+        page(Page::Size.about(), &content)
     }
 
     /// Half of the room, so that neither gets too little before anyone moved the slider.
@@ -2172,10 +2036,7 @@ impl Ui {
         buttons.append(&p.ok);
         p.card.append(&buttons);
         content.append(&p.card);
-        page(
-            "Choose a partition or free space, then what to do with it. Nothing changes before you install.",
-            &content,
-        )
+        page(Page::Partitions.about(), &content)
     }
 
     fn connect_parts(self: &Rc<Self>) {
@@ -2655,20 +2516,13 @@ impl Ui {
             Some(("Disk", disk.as_ref().map(describe).unwrap_or_default())),
             Some((
                 "How",
-                match &*self.how.borrow() {
-                    Some(How::Beside(way)) => {
-                        let (title, about) = beside_words(disk.as_ref(), way, self.spent(way));
-                        format!("{title}. {about}")
-                    }
-                    Some(How::Manual(layout)) => {
-                        let mut words = "Partitioned by hand:".to_owned();
-                        for change in layout.describe() {
-                            words.push_str(&format!("\n• {change}"));
-                        }
-                        words
-                    }
-                    _ => "Erase the whole disk".into(),
-                },
+                self.how.borrow().as_ref().map_or(String::new(), |how| {
+                    let spent = match how {
+                        How::Beside(way) => self.spent(way),
+                        _ => 0,
+                    };
+                    chosen_words(disk.as_ref(), how, spent)
+                }),
             )),
             Some(("User", who)),
             ids,
@@ -2716,44 +2570,9 @@ impl Ui {
             self.summary.attach(&value, 1, i as i32, 1, 1);
         }
         let how = self.how.borrow().clone();
-        let smaller = match &how {
-            Some(How::Beside(
-                way @ Beside {
-                    shrink: Some(_), ..
-                },
-            )) => way.next_to.clone().or(Some("Windows".into())),
-            _ => None,
-        };
-        let shrinking = smaller.as_deref().map(|name| {
-            let mut words = format!(
-                "{name} will be made smaller. Back up your files first: if the power goes off meanwhile, \
-                 they can be lost."
-            );
-            if name == "Windows" {
-                words.push_str(" Windows checks its disk once when it starts next, which is normal.");
-            }
-            words
-        });
-        let erased = match (&how, disk.as_ref()) {
-            _ if shrinking.is_some() => shrinking.as_deref().unwrap(),
-            (Some(How::Beside(_)), _) => "Nothing else on this disk changes.",
-            (Some(How::Manual(_)), _) => {
-                "The partitions change as listed below. What's on a partition that's deleted or erased is \
-                 lost. Back up your files first: if the power goes off meanwhile, more can be lost."
-            }
-            (_, Some(disk)) if disk.windows => {
-                "Windows and everything else on this disk will be erased. There's no way back."
-            }
-            _ => "Everything on this disk will be erased. There's no way back.",
-        };
-        let make_smaller = smaller.map(|name| format!("Hold to make {name} smaller and install"));
-        self.start_label.set_label(match &how {
-            _ if make_smaller.is_some() => make_smaller.as_deref().unwrap(),
-            Some(How::Beside(_)) => "Hold to install",
-            Some(How::Manual(_)) => "Hold to change the partitions and install",
-            _ => "Hold to erase the disk and install",
-        });
-        let mut warnings = vec![erased];
+        let (erased, hold) = last_words(how.as_ref(), disk.as_ref());
+        self.start_label.set_label(&hold);
+        let mut warnings = vec![erased.as_str()];
         if self.refuses_adamite.get() {
             warnings.push(SECURE_BOOT);
         }
@@ -2773,22 +2592,7 @@ impl Ui {
         ) else {
             return;
         };
-        let copying = match &how {
-            How::Erase => "Erasing the disk and copying Adamite",
-            How::Beside(_) | How::Manual(_) => "Copying Adamite",
-        };
-        let making_room = match &how {
-            How::Beside(
-                way @ Beside {
-                    shrink: Some(_), ..
-                },
-            ) => format!(
-                "Making {} smaller",
-                way.next_to.as_deref().unwrap_or("Windows")
-            ),
-            How::Manual(_) => "Changing the partitions".into(),
-            _ => "Making room for Adamite".into(),
-        };
+        let steps = step_words(&how);
         let unlock = match &how {
             How::Beside(Beside {
                 shrink: Some((number, _)),
@@ -2832,14 +2636,7 @@ impl Ui {
                 step,
                 move || {
                     ui.moving.pulse();
-                    let words = [
-                        "Checking the disk",
-                        making_room.as_str(),
-                        copying,
-                        "Setting up your user",
-                        "Finishing",
-                    ];
-                    let now = words[step.load(Ordering::Relaxed).min(words.len() - 1)];
+                    let now = steps[step.load(Ordering::Relaxed).min(steps.len() - 1)].as_str();
                     if ui.doing.label() != now {
                         ui.doing.set_label(now);
                         ui.doing
@@ -3060,9 +2857,6 @@ impl Ui {
     }
 }
 
-const SECURE_BOOT: &str = "Secure Boot is on, and this device doesn't trust Adamite's key. After installing, it \
-    won't start Adamite until you turn Secure Boot off in the firmware settings.";
-
 /// Does something slow on another thread.
 async fn wait<T: Send + 'static>(slow: impl FnOnce() -> T + Send + 'static) -> T {
     gio::spawn_blocking(slow).await.expect("a thread failed")
@@ -3158,53 +2952,6 @@ fn text_row(name: &str) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&label).build()
 }
 
-/// A disk in one line. The end of the serial number tells two equal ones apart.
-fn describe(disk: &Disk) -> String {
-    let model = if disk.model.is_empty() {
-        "Disk without a name"
-    } else {
-        &disk.model
-    };
-    let kind = match disk.kind {
-        Kind::Internal => "internal",
-        Kind::Usb => "USB",
-        Kind::SdCard => "SD card",
-    };
-    let serial: Vec<char> = disk.serial.chars().collect();
-    let end: String = serial[serial.len().saturating_sub(6)..].iter().collect();
-    let serial = if end.is_empty() {
-        String::new()
-    } else {
-        format!(", serial number …{end}")
-    };
-    format!("{model}, {}, {kind}{serial}", size(disk.size))
-}
-
-fn contents(disk: &Disk) -> String {
-    let has = |types: &[&str]| {
-        disk.parts
-            .iter()
-            .any(|p| types.contains(&p.fstype.as_str()))
-    };
-    let mut found = Vec::new();
-    if disk.windows {
-        found.push("Windows");
-    }
-    if has(&["ext4", "btrfs", "xfs", "f2fs"]) {
-        found.push("Linux");
-    }
-    if has(&["crypto_LUKS"]) {
-        found.push("an encrypted partition");
-    }
-    match (found.as_slice(), disk.partitions) {
-        ([], 0) => "Empty".into(),
-        ([], 1) => "Has 1 partition on it".into(),
-        ([], n) => format!("Has {n} partitions on it"),
-        ([one], _) => format!("Has {one} on it"),
-        ([first @ .., last], _) => format!("Has {} and {last} on it", first.join(", ")),
-    }
-}
-
 fn disk_row(disk: &Disk) -> gtk::ListBoxRow {
     let name = text(&describe(disk));
     name.add_css_class("heading");
@@ -3219,75 +2966,6 @@ fn disk_row(disk: &Disk) -> gtk::ListBoxRow {
     both.append(&name);
     both.append(&on_it);
     gtk::ListBoxRow::builder().child(&both).build()
-}
-
-/// A way to install, in a heading and a line, and for the summary.
-/// The way with the most room, in the list of ways to install.
-fn room_words(way: &Beside, spent: u64) -> (String, String) {
-    let name = way.next_to.as_deref().unwrap_or("Windows");
-    match way.shrink {
-        Some(_) => (
-            format!("Next to {name}"),
-            format!(
-                "{name} gets smaller, and you choose how much room Adamite gets: up to {}.",
-                size(way.size - spent)
-            ),
-        ),
-        None => (
-            "In the free space".into(),
-            format!(
-                "Up to {} for Adamite. Nothing else on the disk changes.",
-                size(way.size - spent)
-            ),
-        ),
-    }
-}
-
-fn beside_words(disk: Option<&Disk>, way: &Beside, spent: u64) -> (String, String) {
-    let adamite = size(way.size - spent);
-    match way.shrink {
-        Some((number, keeps)) => {
-            let was = disk
-                .and_then(|d| d.parts.iter().find(|p| p.number == number))
-                .map_or(String::new(), |p| format!(" from {}", size(p.size)));
-            let name = way.next_to.as_deref().unwrap_or("Windows");
-            (
-                format!("Next to {name}, with {adamite} for Adamite"),
-                format!("{name} shrinks{was} to {}.", size(keeps)),
-            )
-        }
-        None => (
-            format!("In the free space, with {adamite} for Adamite"),
-            "Nothing else on the disk changes.".into(),
-        ),
-    }
-}
-
-fn how_row(disk: &Disk, how: &How, spent: u64) -> gtk::ListBoxRow {
-    let (title, about) = match how {
-        How::Beside(way) => room_words(way, spent),
-        How::Manual(_) => (
-            "Change the partitions yourself".into(),
-            "Delete, make and resize partitions, and choose where Adamite goes. Nothing changes before \
-             you install."
-                .into(),
-        ),
-        How::Erase => (
-            "Erase the whole disk".into(),
-            if disk.windows {
-                format!(
-                    "Adamite gets all {}. Windows and everything else on it is lost.",
-                    size(disk.size)
-                )
-            } else {
-                format!(
-                    "Adamite gets all {}. Everything on it is lost.",
-                    size(disk.size)
-                )
-            },
-        ),
-    };
-    how_row_words(&title, &about)
 }
 
 fn how_row_words(title: &str, about: &str) -> gtk::ListBoxRow {
@@ -3306,68 +2984,8 @@ fn how_row_words(title: &str, about: &str) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&both).build()
 }
 
-/// A class for the list, and the same color for the bar.
-fn color(layout: &Layout, item: &Piece) -> (&'static str, (f64, f64, f64, f64)) {
-    let Piece::Slot(i) = item else {
-        return ("free", (1.0, 1.0, 1.0, 0.08));
-    };
-    let slot = &layout.slots[*i];
-    if layout.is_root(slot) {
-        return ("adamite", (0.25, 0.88, 0.82, 1.0));
-    }
-    if layout.is_esp(slot) {
-        return ("efi", (0.9, 0.65, 0.2, 1.0));
-    }
-    match layout.fstype(slot).as_str() {
-        "ntfs" | "NTFS" => ("ntfs", (0.33, 0.52, 0.86, 1.0)),
-        "btrfs" | "ext4" | "xfs" => ("linux", (0.5, 0.72, 0.38, 1.0)),
-        _ => ("other", (0.55, 0.55, 0.6, 1.0)),
-    }
-}
-
 fn part_row(layout: &Layout, item: &Piece) -> gtk::ListBoxRow {
-    let (title, about) = match *item {
-        Piece::Free { size: bytes, .. } => ("Free space".to_owned(), size(bytes)),
-        Piece::Slot(i) => {
-            let slot = &layout.slots[i];
-            let part = layout.part(slot);
-            let name = part
-                .map(|p| {
-                    if p.label.is_empty() {
-                        &p.kind
-                    } else {
-                        &p.label
-                    }
-                })
-                .filter(|n| !n.is_empty())
-                .map_or(String::new(), |n| format!(": {n}"));
-            let title = match slot.number {
-                Some(n) => format!("Partition {n}{name}"),
-                None => "New partition".into(),
-            };
-            let fstype = layout.fstype(slot);
-            let mut about = vec![
-                if fstype.is_empty() {
-                    "No filesystem".into()
-                } else {
-                    fstype
-                },
-                size(slot.size),
-            ];
-            if let Some(was) = part.map(|p| p.size).filter(|was| *was != slot.size) {
-                about.push(format!("was {}", size(was)));
-            }
-            if layout.is_root(slot) {
-                about.push("Adamite goes here".into());
-            } else if layout.is_esp(slot) {
-                about.push("EFI".into());
-            }
-            if slot.number.is_some() && slot.format.is_some() {
-                about.push("Will be erased".into());
-            }
-            (title, about.join(" · "))
-        }
-    };
+    let (title, about) = part_words(layout, item);
     let swatch = gtk::Box::builder()
         .width_request(14)
         .height_request(14)
@@ -3395,33 +3013,14 @@ fn part_row(layout: &Layout, item: &Piece) -> gtk::ListBoxRow {
 }
 
 fn wifi_row(wifi: &Wifi, connected: bool) -> gtk::ListBoxRow {
-    let bars = match wifi.signal {
-        75.. => "excellent",
-        50..75 => "good",
-        25..50 => "ok",
-        _ => "weak",
-    };
+    let bars = signal(wifi);
     let icon = gtk::Image::builder()
         .icon_name(format!("network-wireless-signal-{bars}-symbolic"))
         .pixel_size(24)
         .build();
     let name = text(&wifi.name);
     name.add_css_class("heading");
-    let mut about = vec![match bars {
-        "excellent" => "Strong signal",
-        "good" => "Good signal",
-        "ok" => "Fair signal",
-        _ => "Weak signal",
-    }];
-    about.push(if wifi.secured {
-        "Needs a password"
-    } else {
-        "Open"
-    });
-    if connected {
-        about.insert(0, "Connected");
-    }
-    let about = text(&about.join(" · "));
+    let about = text(&wifi_words(wifi, connected));
     about.add_css_class("dim-label");
     let words = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -3568,73 +3167,5 @@ fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
         widget.add_css_class(class);
     } else {
         widget.remove_css_class(class);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pages_in_order() {
-        assert_eq!(Page::Welcome.step(-1), None);
-        assert_eq!(Page::Welcome.step(1), Some(Page::Network));
-        assert_eq!(Page::Network.step(1), Some(Page::Keyboard));
-        assert_eq!(Page::Disk.step(1), Some(Page::Space));
-        assert_eq!(Page::Space.step(1), Some(Page::User));
-        assert_eq!(Page::User.step(1), Some(Page::Confirm));
-        assert_eq!(Page::Confirm.step(1), None);
-        for page in [Page::Installing, Page::Done, Page::Failed] {
-            assert_eq!(
-                (page.step(-1), page.step(0), page.step(1)),
-                (None, None, None)
-            );
-        }
-    }
-
-    #[test]
-    fn says_whats_on_a_disk() {
-        let part = |fstype: &str| crate::disk::Part {
-            number: 1,
-            start: 0,
-            size: 0,
-            fstype: fstype.into(),
-            kind: String::new(),
-            label: String::new(),
-        };
-        let disk = |windows: bool, fstypes: &[&str]| Disk {
-            seq: 1,
-            size: 0,
-            model: String::new(),
-            serial: String::new(),
-            kind: Kind::Internal,
-            partitions: fstypes.len(),
-            windows,
-            parts: fstypes.iter().map(|f| part(f)).collect(),
-        };
-        assert_eq!(contents(&disk(false, &[])), "Empty");
-        assert_eq!(
-            contents(&disk(false, &["vfat", "swap"])),
-            "Has 2 partitions on it"
-        );
-        assert_eq!(
-            contents(&disk(true, &["vfat", "ntfs"])),
-            "Has Windows on it"
-        );
-        assert_eq!(
-            contents(&disk(false, &["vfat", "btrfs"])),
-            "Has Linux on it"
-        );
-        assert_eq!(
-            contents(&disk(true, &["ntfs", "ext4", "crypto_LUKS"])),
-            "Has Windows, Linux and an encrypted partition on it"
-        );
-    }
-
-    #[test]
-    fn sizes_as_in_shops() {
-        assert_eq!(size(512_110_190_592), "512 GB");
-        assert_eq!(size(1_000_204_886_016), "1.0 TB");
-        assert_eq!(size(2_000_398_934_016), "2.0 TB");
     }
 }

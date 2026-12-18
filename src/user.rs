@@ -1,5 +1,7 @@
 //! The person who will use the new system.
 
+use unicode_normalization::UnicodeNormalization;
+
 /// Names that Adamite already uses, so `useradd` would refuse them after the disk was erased.
 /// Made from the passwd, group and sysusers.d files of the image.
 const RESERVED: &str = include_str!("../data/reserved-names");
@@ -67,9 +69,9 @@ pub fn check_password(password: &str) -> Result<(), &'static str> {
 pub fn suggest_name(full_name: &str) -> String {
     let first = full_name.split_whitespace().next().unwrap_or_default();
     // Splits an é into an e and its accent.
-    let plain = gtk::glib::normalize(first, gtk::glib::NormalizeMode::Default).to_ascii_lowercase();
-    plain
-        .chars()
+    first
+        .nfd()
+        .map(|c| c.to_ascii_lowercase())
         .filter(char::is_ascii_lowercase)
         .take(32)
         .collect()

@@ -1,7 +1,18 @@
+use std::env;
+
 use adamite_installer::ui;
 use gtk::{gdk, glib};
 
 fn main() {
+    // SAFETY: there's no other thread yet that could read them meanwhile.
+    unsafe {
+        // Getting a graphics card ready takes up to 0.6 s, and these pages don't need one.
+        if env::var_os("GSK_RENDERER").is_none() {
+            env::set_var("GSK_RENDERER", "cairo");
+        }
+        // Or libadwaita loads its light style first, and then the dark one below.
+        env::set_var("ADW_DEBUG_COLOR_SCHEME", "prefer-dark");
+    }
     // The window's app ID, which compositors match on. Without it, GTK calls it "GTK Application".
     glib::set_prgname(Some("adamite-installer"));
     if let Err(e) = adw::init() {

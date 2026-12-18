@@ -1,0 +1,40 @@
+[package]
+name = "adamite-installer-rune"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+adamite-installer = { path = "..", default-features = false }
+
+# Before its first release, so it stays at one commit.
+[dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "6302c68f4489fc01457eb3be45df658712b8ad21"
+default-features = false
+features = [
+    "accessibility",
+    "a11y-tree",
+    "cpu-boot",
+    "dbus",
+    "embedded-mono",
+    "embedded-sans",
+    "full-runtime",
+    "icons",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "text-edit",
+    "text-full",
+    "uber-shaders",
+    "virtual-list",
+    "wgsl-compiler",
+]
+
+# The same as ../Cargo.toml, so that the benchmark compares the same kind of build.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

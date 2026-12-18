@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/data">
+        <file alias="wordmark.png">../../data/adamite-wordmark.png</file>
+    </qresource>
+</RCC>

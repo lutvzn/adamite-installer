@@ -5,11 +5,23 @@ edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
 
+[features]
+default = ["gtk"]
+# The GTK interface. The ones in rune/ and qt/ leave it out.
+gtk = ["dep:adamite-keyboard", "dep:adw", "dep:gtk"]
+
+[[bin]]
+name = "adamite-installer"
+path = "src/main.rs"
+required-features = ["gtk"]
+
 [dependencies]
-adamite-keyboard = { git = "https://github.com/lutvzn/adamite-keyboard", tag = "v0.1.0" }
-adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
-gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
+adamite-keyboard = { git = "https://github.com/lutvzn/adamite-keyboard", tag = "v0.1.0", optional = true }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"], optional = true }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"], optional = true }
 serde_json = "1"
+# Takes the accents off a suggested username. glib did this, but only the GTK interface has it.
+unicode-normalization = "0.1"
 
 [profile.release]
 lto = true
