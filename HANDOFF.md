@@ -1,5 +1,24 @@
 # adamite-installer: handoff
 
+## Changes for 0.5
+
+- **Installation and recovery** shows the available actions after you choose a disk. Recovery skips
+  user setup and still requires the two-second hold on Confirm.
+- **Restore a boot entry** adds a missing Fedora/Adamite, Windows, or Ubuntu entry when its loader
+  is still on an EFI partition. The restored entry goes first; existing entries are kept.
+- **Repair an interrupted installation** restores the original EFI partition's type after an
+  interrupted installation beside Fedora. New installs write and sync a marker with both partition
+  IDs before switching the type. Recovery clears it after verifying the repair.
+- **Reinstall Adamite and keep your files** uses the installer USB to create a fresh OSTree
+  deployment. It preserves the update channel, merges local configuration, and checks the existing
+  home accounts before making the new deployment the default. Previous deployments and the EFI
+  partition are kept. This requires an unencrypted, single-partition Btrfs Adamite system with
+  its existing OSTree repository and GRUB configuration readable. Older installer ISOs can use
+  the OCI image already on the stick; it goes through the same size and checksum checks.
+- QEMU/OVMF tests restored a missing Fedora entry and completed an interrupted EFI switch.
+  Offline reinstall from the Adamite live ISO booted the new deployment with SELinux enforcing,
+  the same account and home file ownership, and the same EFI partition contents.
+
 ## Changes for 0.4
 
 - `src/source.rs` checks the image before any partition changes. For a download, Skopeo checks

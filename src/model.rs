@@ -20,6 +20,7 @@ use crate::luks;
 use crate::machine::{self, Battery};
 use crate::network::{self, Wifi};
 use crate::pad::{self, Button};
+use crate::recovery::{self, Recovery};
 use crate::user::{self, User};
 use crate::words::*;
 
@@ -357,6 +358,7 @@ pub struct Model {
     layout: Option<Layout>,
     pub part_note: String,
     measuring: bool,
+    room_look: u64,
     pub card: Option<Card>,
     pub battery: Option<Battery>,
     enough_memory: bool,
@@ -472,6 +474,7 @@ impl Model {
             layout: None,
             part_note: String::new(),
             measuring: false,
+            room_look: 0,
             card: None,
             battery: None,
             enough_memory: true,
@@ -668,6 +671,14 @@ impl Model {
         &self.texts[field as usize]
     }
 
+    pub fn how(&self) -> Option<&How> {
+        self.how.as_ref()
+    }
+
+    fn is_recovery(&self) -> bool {
+        matches!(self.how, Some(How::Recover(_)))
+    }
+
     /// Such as "2 of 7", or nothing.
     pub fn progress(&self) -> String {
         // Partitioning by hand is part of choosing where to install.
@@ -675,8 +686,13 @@ impl Model {
             Page::Partitions | Page::Size => Page::Space,
             page => page,
         };
-        let step = Page::QUESTIONS.iter().position(|p| *p == counted);
-        let steps = Page::QUESTIONS.len() - 1;
+        let recovery = self.is_recovery();
+        let skip = recovery.then_some(Page::User);
+        let step = Page::QUESTIONS
+            .iter()
+            .filter(|p| Some(**p) != skip)
+            .position(|p| *p == counted);
+        let steps = Page::QUESTIONS.len() - 1 - usize::from(recovery);
         step.filter(|i| *i > 0)
             .map_or(String::new(), |i| format!("{i} of {steps}"))
     }
@@ -692,9 +708,9 @@ impl Model {
             Id::Next => self.is_question() && self.page != Page::Confirm,
             Id::Keyboard => matches!(self.page, Page::User | Page::Network),
             Id::Power => self.is_question(),
-            Id::RememberWifi => self.active_wifi.is_some(),
-            Id::Offline => self.can_offline,
-            Id::Encrypt => self.has_tpm,
+            Id::RememberWifi => self.active_wifi.is_some() && !self.is_recovery(),
+            Id::Offline => self.can_offline && !self.is_recovery(),
+            Id::Encrypt => self.has_tpm && !self.is_recovery(),
             Id::SaveExport => {
                 self.disk.is_some()
                     && (self.page == Page::Failed
@@ -1036,7 +1052,7 @@ impl Model {
     }
 
     pub fn encrypts(&self) -> bool {
-        self.has_tpm && self.encrypt
+        !self.is_recovery() && self.has_tpm && self.encrypt
     }
 
     /// What Adamite's boot partitions take of its room, so that the sizes shown are its own partition's.
@@ -1073,8 +1089,11 @@ impl Model {
         let mut summary = vec![
             ("Disk", self.disk.as_ref().map(describe).unwrap_or_default()),
             ("How", how),
-            ("User", who),
         ];
+        if self.is_recovery() {
+            return summary;
+        }
+        summary.push(("User", who));
         if self.own_ids {
             let ids = format!("{} and {}", user.uid, user.gid);
             summary.push(("User and group ID", ids));
@@ -1990,6 +2009,7 @@ impl Model {
 
     fn go_back(&mut self) {
         let page = match (self.page, &self.how) {
+            (Page::Confirm, Some(How::Recover(_))) => Some(Page::Space),
             (Page::Partitions | Page::Size, _) => Some(Page::Space),
             (Page::User, Some(How::Manual(_))) => Some(Page::Partitions),
             (Page::User, Some(How::Beside(_))) => Some(Page::Size),
@@ -2012,6 +2032,7 @@ impl Model {
             return self.announce(problem, true);
         }
         let page = match (self.page, &self.how) {
+            (Page::Space, Some(How::Recover(_))) => Some(Page::Confirm),
             (Page::Space, Some(How::Manual(_))) => Some(Page::Partitions),
             (Page::Space, Some(How::Beside(_))) => Some(Page::Size),
             (Page::Size, _) => {
@@ -2036,7 +2057,9 @@ impl Model {
         self.page = page;
         match page {
             // Without the internet, downloading can't work.
-            Page::Confirm if self.online.is_none() && self.can_offline => self.offline = true,
+            Page::Confirm if !self.is_recovery() && self.online.is_none() && self.can_offline => {
+                self.offline = true
+            }
             Page::Disk => self.wait(disk::list, |m, disks| {
                 m.set_disks(disks);
             }),
@@ -2059,7 +2082,8 @@ impl Model {
             Page::User => Id::Field(Field::FullName),
             Page::Size => Id::Slider(Slider::Room),
             Page::Confirm => Id::Back,
-            Page::Done => Id::Restart,
+            Page::Done if self.recovery.is_empty() => Id::Restart,
+            Page::Done => Id::KeySaved,
             Page::Failed => Id::Again,
             _ => Id::Next,
         };
@@ -2074,10 +2098,13 @@ impl Model {
     fn try_again(&mut self) {
         // What's on the disk changed, but it has to be the same disk.
         self.disk = self.disk.as_ref().and_then(Disk::refreshed);
-        let beside = !matches!(self.how, Some(How::Erase) | None);
+        let rescan = matches!(
+            self.how,
+            Some(How::Beside(_) | How::Manual(_) | How::Recover(_))
+        );
         match self.disk {
             // The partitions changed, so the ways to fit Adamite in may have too.
-            Some(_) if beside => self.go(Page::Space),
+            Some(_) if rescan => self.go(Page::Space),
             Some(_) => self.go(Page::Confirm),
             None => {
                 self.choose_no_disk();
@@ -2154,6 +2181,8 @@ impl Model {
 
     /// The ways to install on the chosen disk. Looking at Windows can take a few seconds.
     fn look_for_room(&mut self) {
+        self.room_look += 1;
+        let look = self.room_look;
         let Some(disk) = self.disk.clone() else {
             return;
         };
@@ -2163,22 +2192,35 @@ impl Model {
         *self.cursor(List::Space) = Cursor::default();
         self.space_note = "Looking at what's on the disk…".into();
         let unlocked = self.unlocked.clone();
-        self.wait(
+        self.quiet(
             move || {
                 if disk.parts.is_empty() {
-                    return (disk, Ok(Vec::new()), Vec::new());
+                    return (disk, Ok(Vec::new()), Vec::new(), Vec::new());
                 }
                 let found = beside::look(&disk, &unlocked);
+                let recoveries = recovery::options(&disk);
                 let mut esps: Vec<u32> = found.iter().flatten().map(|w| w.esp).collect();
                 esps.dedup();
                 esps.retain(|n| install::has_fedora(&disk.partition(*n)).unwrap_or(false));
-                (disk, found, esps)
+                (disk, found, esps, recoveries)
             },
-            |m, (disk, found, esps)| m.show_room(&disk, found, esps),
+            move |m, (disk, found, esps, recoveries)| {
+                if m.room_look != look {
+                    return false;
+                }
+                m.show_room(&disk, found, esps, recoveries);
+                true
+            },
         );
     }
 
-    fn show_room(&mut self, disk: &Disk, found: Result<Vec<Beside>, String>, esps: Vec<u32>) {
+    fn show_room(
+        &mut self,
+        disk: &Disk,
+        found: Result<Vec<Beside>, String>,
+        esps: Vec<u32>,
+        recoveries: Vec<Recovery>,
+    ) {
         // Someone went back and chose another disk meanwhile.
         if self.disk.as_ref() != Some(disk) {
             return;
@@ -2198,16 +2240,17 @@ impl Model {
             locked.map(|p| p.number).collect()
         };
         self.space_note = match &found {
-            Err(_) if !self.locked.is_empty() => {
-                "To install Adamite next to the system on an encrypted partition, unlock it first."
-                    .into()
-            }
+            Err(why) if !self.locked.is_empty() => format!(
+                "To install Adamite next to the system on an encrypted partition, unlock it first. \
+                 Adamite can't go next to what's there. {why}"
+            ),
             Err(why) => format!("Adamite can't go next to what's there. {why}"),
             Ok(_) => String::new(),
         };
         let ways = found.unwrap_or_default().into_iter().map(How::Beside);
         let others = [How::Erase, How::Manual(Layout::new(disk))];
-        self.hows = ways.chain(others).collect();
+        let recoveries = recoveries.into_iter().map(How::Recover);
+        self.hows = ways.chain(recoveries).chain(others).collect();
         let row = self.hows.iter().position(|h| match (h, &self.how) {
             (How::Manual(_), Some(How::Manual(_))) => true,
             // The chosen one was made smaller with the slider.
@@ -2278,6 +2321,17 @@ impl Model {
         self.refresh_parts();
     }
 
+    fn recovery_key_for(&self, how: &How) -> Option<String> {
+        (self.encrypts() && !matches!(how, How::Recover(_))).then(install::recovery_key)
+    }
+
+    fn wifi_for(&self, how: &How) -> Option<String> {
+        if matches!(how, How::Recover(_)) {
+            return None;
+        }
+        self.active_wifi.clone().filter(|_| self.remember_wifi)
+    }
+
     fn install(&mut self) {
         let (Some(disk), Some(layout), Some(variant), Some(zone), Some(how)) = (
             self.disk.clone(),
@@ -2296,6 +2350,13 @@ impl Model {
             _ => None,
         };
         let steps = step_words(&how);
+        let recovery_key = self.recovery_key_for(&how);
+        let wifi = self.wifi_for(&how);
+        let source = if matches!(how, How::Recover(_)) || self.offline {
+            install::Source::ThisStick
+        } else {
+            install::Source::Download
+        };
         let choices = Choices {
             disk,
             user: self.user(),
@@ -2303,15 +2364,11 @@ impl Model {
             variant: variant.id.clone(),
             time_zone: zone.id.clone(),
             hostname: self.text(Field::Hostname).into(),
-            source: if self.offline {
-                install::Source::ThisStick
-            } else {
-                install::Source::Download
-            },
-            how,
-            recovery_key: self.encrypts().then(install::recovery_key),
+            source,
+            recovery_key,
             unlock,
-            wifi: self.active_wifi.clone().filter(|_| self.remember_wifi),
+            wifi,
+            how,
         };
         self.recovery = choices.recovery_key.clone().unwrap_or_default();
         self.key_saved = false;
@@ -2432,6 +2489,7 @@ impl Model {
     fn show_failure(&mut self, failure: &Failure) {
         let disk = match (failure.disk_changed, &self.how) {
             (false, _) => "Nothing on the disk was changed.",
+            (_, Some(How::Recover(_))) => "Recovery may have changed the disk or firmware.",
             (_, Some(How::Beside(_) | How::Manual(_))) => "The disk has already been changed.",
             _ => "The disk has already been erased.",
         };
@@ -2623,7 +2681,7 @@ mod tests {
             esp: 1,
             next_to: Some("Windows".into()),
         };
-        m.show_room(&disk(1), Ok(vec![way.clone()]), Vec::new());
+        m.show_room(&disk(1), Ok(vec![way.clone()]), Vec::new(), Vec::new());
         assert!(m.how.is_none(), "nobody chose it yet");
         m.choose(List::Space, 0);
         m.page = Page::Size;
@@ -2746,5 +2804,77 @@ mod tests {
             }
         }
         assert_eq!(m.find("Restart"), None);
+    }
+
+    #[test]
+    fn recovery_skips_user_and_simplifies_confirm() {
+        let mut m = model();
+        let how = How::Recover(crate::recovery::Recovery::Interrupted {
+            esp: 2,
+            original: 1,
+        });
+        m.disk = Some(disk(1));
+        m.how = Some(how.clone());
+        m.page = Page::Space;
+        m.can_offline = true;
+        m.has_tpm = true;
+        m.encrypt = true;
+        m.active_wifi = Some("home".into());
+        m.remember_wifi = true;
+        m.go_on();
+        assert_eq!(m.page, Page::Confirm);
+        assert_eq!(m.progress(), "6 of 6");
+        assert!(!m.offline);
+        assert!(!m.shows(Id::Offline));
+        assert!(!m.shows(Id::RememberWifi));
+        assert!(!m.shows(Id::Encrypt));
+        assert!(
+            m.rows()
+                .iter()
+                .flatten()
+                .all(|id| !matches!(id, Id::Offline | Id::RememberWifi | Id::Encrypt))
+        );
+        assert_eq!(
+            m.summary()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["Disk", "How"]
+        );
+        assert_eq!(m.recovery_key_for(&how), None);
+        assert_eq!(m.wifi_for(&how), None);
+        // Back goes to Space, not User.
+        m.disk = None;
+        m.go_back();
+        assert_eq!(m.page, Page::Space);
+    }
+
+    #[test]
+    fn recovery_failure_and_options() {
+        let mut m = model();
+        let disk = disk(1);
+        let recovery = Recovery::Interrupted {
+            esp: 2,
+            original: 1,
+        };
+        let how = How::Recover(recovery.clone());
+        m.disk = Some(disk.clone());
+        m.how = Some(how);
+        m.show_room(&disk, Ok(Vec::new()), Vec::new(), vec![recovery]);
+        assert!(matches!(m.hows.first(), Some(How::Recover(_))));
+        m.show_failure(&Failure {
+            reason: "failed".into(),
+            disk_changed: true,
+        });
+        assert!(
+            m.failure
+                .contains("Recovery may have changed the disk or firmware.")
+        );
+        assert!(!m.failure.contains("erased"));
+        m.show_failure(&Failure {
+            reason: "failed".into(),
+            disk_changed: false,
+        });
+        assert!(m.failure.contains("Nothing on the disk was changed."));
     }
 }

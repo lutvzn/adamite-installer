@@ -9,6 +9,12 @@ use std::{
     process::Command,
 };
 
+pub(crate) const ISO_IMAGE: &str = "/run/install/repo/adamite";
+
+pub(crate) fn can_pack() -> bool {
+    Path::new(PACK).is_file() && Path::new("/run/rootfsbase/usr").is_dir()
+}
+
 /// Keep the temporary image alive until bootc has finished reading it.
 pub struct Prepared {
     pub reference: String,
@@ -29,26 +35,32 @@ pub fn prepare(source: Source, report: &mut impl FnMut(Download)) -> Result<Prep
                 _cache: cache,
             })
         }
-        Source::ThisStick => {
-            let check = || {
-                command(PACK, &[], None)?;
-                let (directory, tag) = PACKED
-                    .strip_prefix("oci:")
-                    .and_then(|reference| reference.rsplit_once(':'))
-                    .ok_or("Invalid packed image reference.")?;
-                check_layout(Path::new(directory), tag)
-            };
-            check().map_err(|details| {
-                format!(
-                    "Adamite couldn't be prepared from this USB stick. Try downloading instead. ({details})"
-                )
-            })?;
-            Ok(Prepared {
-                reference: PACKED.into(),
+        Source::ThisStick => prepare_stick()
+            .map(|reference| Prepared {
+                reference,
                 _cache: None,
             })
-        }
+            .map_err(|details| format!("{details} Try downloading instead.")),
     }
+}
+
+pub(crate) fn prepare_stick() -> Result<String, String> {
+    let prepare = || {
+        let reference = if can_pack() {
+            command(PACK, &[], None)?;
+            PACKED.to_owned()
+        } else {
+            format!("oci:{ISO_IMAGE}:adamite")
+        };
+        let (directory, tag) = reference
+            .strip_prefix("oci:")
+            .and_then(|reference| reference.rsplit_once(':'))
+            .ok_or("Invalid packed image reference.")?;
+        check_layout(Path::new(directory), tag)?;
+        Ok::<_, String>(reference)
+    };
+    prepare()
+        .map_err(|details| format!("Adamite couldn't be prepared from this USB stick. ({details})"))
 }
 
 fn download() -> Result<(String, u64), String> {
@@ -124,7 +136,9 @@ fn check_layout(directory: &Path, tag: &str) -> Result<(), String> {
 
     let manifest = json(&blob(directory, entry)?)?;
     if manifest["schemaVersion"].as_u64() != Some(2)
-        || manifest["mediaType"].as_str() != Some(MANIFEST)
+        || manifest
+            .get("mediaType")
+            .is_some_and(|value| value != MANIFEST)
         || manifest["config"]["mediaType"].as_str() != Some(CONFIG)
     {
         return Err("Invalid OCI image manifest.".into());
@@ -150,7 +164,10 @@ fn check_layout(directory: &Path, tag: &str) -> Result<(), String> {
         return Err("Invalid OCI root filesystem configuration.".into());
     }
     for layer in layers {
-        if layer["mediaType"].as_str() != Some(LAYER) {
+        if !matches!(
+            layer["mediaType"].as_str(),
+            Some(LAYER | "application/vnd.oci.image.layer.v1.tar+gzip")
+        ) {
             return Err("Invalid OCI layer type.".into());
         }
         blob(directory, layer)?;
@@ -273,6 +290,16 @@ mod tests {
         .unwrap();
         assert!(check_layout(&directory, "adamite").is_ok());
         assert!(check_layout(&directory, "other-tag").is_err());
+
+        // Older installer ISOs have gzip layers and omit the optional manifest mediaType.
+        let mut legacy = manifest;
+        legacy.as_object_mut().unwrap().remove("mediaType");
+        legacy["layers"][0]["mediaType"] = json!("application/vnd.oci.image.layer.v1.tar+gzip");
+        let mut entry = write_blob(legacy.to_string().as_bytes(), MANIFEST);
+        entry["annotations"] = json!({(REF_NAME): "adamite"});
+        let legacy_index = json!({"schemaVersion": 2, "manifests": [entry]});
+        fs::write(directory.join("index.json"), legacy_index.to_string()).unwrap();
+        assert!(check_layout(&directory, "adamite").is_ok());
 
         fs::write(&layer_path, b"other").unwrap();
         assert!(

@@ -10,7 +10,7 @@ use adamite_installer::model::{
 };
 use adamite_installer::words::{
     CONTROLS, ENCRYPT, INTRO, KEEP_KEY, KEY_SAVED, KINDS, NO_DISK, NO_WIFI, NOTHING_YET, OFFLINE,
-    Page, REMEMBER_WIFI, TAKE_OUT, WAIT,
+    Page, REMEMBER_WIFI, WAIT, done_words, operation_title,
 };
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -178,7 +178,7 @@ impl qobject::App {
             "icons": icons, "fields": fields, "acts": acts,
             "kinds": KINDS.map(|k| k.0),
             "controls": CONTROLS,
-            "intro": INTRO, "wait": WAIT, "takeOut": TAKE_OUT, "keepKey": KEEP_KEY,
+            "intro": INTRO, "wait": WAIT, "keepKey": KEEP_KEY,
             "nothingYet": NOTHING_YET, "noWifi": NO_WIFI, "noDisk": NO_DISK,
             "offline": OFFLINE, "encrypt": ENCRYPT,
             "rememberWifi": REMEMBER_WIFI, "keySaved": KEY_SAVED,
@@ -327,7 +327,7 @@ fn draw(m: &Model, lists: &mut HashMap<&'static str, (Vec<Line>, usize)>) -> Val
         })
     };
     let mut ui = json!({
-        "page": m.page.name(), "title": m.page.title(), "about": m.page.about(),
+        "page": m.page.name(), "title": operation_title(m.page, m.how()), "about": m.page.about(),
         "progress": m.progress(), "battery": m.battery_label(),
         "focus": m.focus().name(), "ring": m.ring, "pad": m.has_pad, "power": m.power_menu,
         "shows": {
@@ -383,7 +383,10 @@ fn draw(m: &Model, lists: &mut HashMap<&'static str, (Vec<Line>, usize)>) -> Val
             "doing": m.doing,
             "download": m.download.as_ref().map(|(at, text)| json!({"at": at, "text": text})),
         }),
-        Page::Done => json!({"recovery": m.recovery, "keySaved": m.key_saved, "export": export()}),
+        Page::Done => json!({
+            "recovery": m.recovery, "keySaved": m.key_saved,
+            "done": done_words(m.how()), "export": export(),
+        }),
         Page::Keyboard | Page::TimeZone => json!({}),
         Page::Failed => json!({"failure": m.failure, "log": m.log, "export": export()}),
     };

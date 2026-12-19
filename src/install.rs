@@ -4,7 +4,7 @@ use crate::{
     beside::{self, Beside, MIB},
     disk::Disk,
     editor::{Layout, Op},
-    luks, network, progress, source,
+    interrupted, luks, network, progress, recovery, source,
     user::User,
 };
 use std::{
@@ -51,6 +51,8 @@ pub enum How {
     Beside(Beside),
     /// Partitioned by hand.
     Manual(Layout),
+    /// A local recovery action. Never enters the normal partitioning or user setup paths.
+    Recover(recovery::Recovery),
 }
 
 /// Where the installed Adamite comes from.
@@ -103,9 +105,12 @@ pub fn install_with_progress(
         eprintln!("{reached:?}: {details}");
         log(&format!("\nFailure stage: {reached:?}\nFAILED: {details}"));
         // So that trying again doesn't find the disk in use.
-        let _ = unmount();
+        if !matches!(choices.how, How::Recover(_)) {
+            let _ = unmount();
+        }
         Failure {
             reason: match reached {
+                _ if matches!(choices.how, How::Recover(_)) => details,
                 // The disk hasn't been changed yet.
                 Step::Checking => details,
                 // ntfsresize is safe to stop, but the partition table may already have changed.
@@ -147,6 +152,9 @@ fn run(
 ) -> Result<(), String> {
     on_step(Step::Checking);
     File::create(LOG).map_err(|e| format!("{LOG}: {e}"))?;
+    if let How::Recover(action) = &choices.how {
+        return recovery::run(&choices.disk, action, on_step);
+    }
     log(&format!("Installation source: {:?}", choices.source));
     choices.user.check()?;
     check_hostname(&choices.hostname)?;
@@ -201,6 +209,7 @@ fn run(
             })
             .collect(),
         How::Erase => Vec::new(),
+        How::Recover(_) => unreachable!(),
     };
     // Adamite's boot files go in the EFI partition's fedora folder, so another Fedora's there would be
     // lost. Next to it, Adamite gets an EFI partition of its own.
@@ -218,6 +227,7 @@ fn run(
             false
         }
         How::Erase => false,
+        How::Recover(_) => unreachable!(),
     };
     if let How::Beside(Beside {
         shrink: Some((number, _)),
@@ -259,6 +269,7 @@ fn run(
                 }
                 How::Manual(layout) => apply(&choices.disk, layout)?,
                 How::Erase => erase(&choices.disk)?,
+                How::Recover(_) => unreachable!(),
             };
             on_step(Step::Copying);
             // The other systems are on the EFI partition Adamite uses, or the one it didn't, with Fedora.
@@ -314,8 +325,7 @@ fn run(
                 };
                 // bootupd installs to the first EFI partition on the disk, which is the other Fedora's, so
                 // that one isn't one while it does.
-                // shortcut: a crash or power loss right here leaves it marked as Linux; it'd be marked
-                // back by hand with sfdisk --part-type.
+                // Record the pair on Adamite's EFI partition before touching the original one.
                 // bootupd points the firmware's "Fedora" entry at Adamite, and that was the other one's, so
                 // it gets one with its own name. Made first, so that bootupd's goes before it.
                 let name = way.next_to.as_deref().unwrap_or("Fedora (before Adamite)");
@@ -335,9 +345,12 @@ fn run(
                     ],
                     None,
                 )?;
-                set_type(&choices.disk, way.esp, LINUX)?;
-                let installed = command("bootc", &args, None);
+                interrupted::record(&choices.disk, way.esp, &esp, Path::new(&efi))?;
+                // Even a failed notification from partx or udev can mean sfdisk succeeded.
+                let installed = set_type(&choices.disk, way.esp, LINUX)
+                    .and_then(|()| command("bootc", &args, None));
                 set_type(&choices.disk, way.esp, EFI)?;
+                interrupted::clear(Path::new(&efi))?;
                 installed?;
             } else {
                 command("bootc", &args, None)?;
@@ -484,7 +497,7 @@ fn fs_uuid(partition: &str) -> Result<String, String> {
     Ok(uuid.to_owned())
 }
 
-fn set_type(disk: &Disk, number: u32, kind: &str) -> Result<(), String> {
+pub(crate) fn set_type(disk: &Disk, number: u32, kind: &str) -> Result<(), String> {
     let path = disk.path();
     command(
         "sfdisk",
@@ -591,6 +604,13 @@ fn other_systems(efi: &Path, uuid: &str, fedora: Option<&str>) -> String {
         .flatten()
     {
         let name = dir.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            continue;
+        }
         // Most start with shim and GRUB, openSUSE's without the x64. Then systemd-boot, rEFInd and Limine.
         const LINUX: &[&str] = &[
             "shimx64.efi",
@@ -882,7 +902,7 @@ pub const BOOT_SIZE: u64 = 1024 * MIB;
 
 /// Whether installing from the USB stick, without the internet, is possible here.
 pub fn can_install_offline() -> bool {
-    Path::new(PACK).is_file() && Path::new("/run/rootfsbase/usr").is_dir()
+    source::can_pack() || Path::new(source::ISO_IMAGE).join("oci-layout").is_file()
 }
 
 fn bootc_args<'a>(disk: &'a str, source: &'a str) -> [&'a str; 11] {

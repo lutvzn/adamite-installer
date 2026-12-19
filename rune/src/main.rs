@@ -12,7 +12,7 @@ use adamite_installer::model::{
 };
 use adamite_installer::words::{
     CONTROLS, ENCRYPT, HOLD, INTRO, KEEP_KEY, KEY_SAVED, KINDS, NO_DISK, NO_WIFI, NOTHING_YET,
-    OFFLINE, Page, REMEMBER_WIFI, TAKE_OUT, WAIT,
+    OFFLINE, Page, REMEMBER_WIFI, WAIT, done_words, operation_title,
 };
 use rune::tok::TextStyle;
 use rune::{
@@ -558,7 +558,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .shrink()
         .items_center()
         .child(
-            words(m.page.title(), 22.0, 700.0, *TEXT)
+            words(operation_title(m.page, m.how()), 22.0, 700.0, *TEXT)
                 .truncate()
                 .role("heading"),
         )
@@ -770,7 +770,7 @@ impl Ui {
                         .justify_center()
                         .items_center()
                         .gap(24.0)
-                        .child(plain(TAKE_OUT))
+                        .child(plain(done_words(m.how())))
                         .children(key)
                         .children(self.export_controls())
                         .children(self.check(Id::KeySaved, KEY_SAVED, m.key_saved))

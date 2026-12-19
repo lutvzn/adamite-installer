@@ -11,7 +11,7 @@ use crate::network::Wifi;
 /// How long the last button has to be held. A stray tap must not erase a disk.
 pub const HOLD: Duration = Duration::from_secs(2);
 
-pub const INTRO: &str = "This installs Adamite on this device: on a whole disk, or next to the system that's on it. \
+pub const INTRO: &str = "Install Adamite on a whole disk or next to another system, or recover an existing installation. \
      Nothing changes before you have answered a few questions and confirmed the last one.";
 pub const WAIT: &str =
     "This takes a few minutes. Don't turn off the device or take out the USB stick.";
@@ -86,7 +86,7 @@ impl Page {
             Self::Keyboard => "Physical keyboard",
             Self::TimeZone => "Time zone",
             Self::Disk => "Disk",
-            Self::Space => "Where to install",
+            Self::Space => "Installation and recovery",
             Self::Partitions => "Partitions",
             Self::Size => "Room for Adamite",
             Self::User => "Your user",
@@ -108,9 +108,9 @@ impl Page {
                 "Only for a keyboard that you connect or that's built in. The touch keyboard doesn't change."
             }
             Self::TimeZone => "Choose a city near you, with the same time.",
-            Self::Disk => "Choose the disk for Adamite. Next, you choose whether it's erased.",
+            Self::Disk => "Choose the disk to install to or recover.",
             Self::Space => {
-                "Install Adamite next to what's on the disk, erase it all, or change the partitions yourself."
+                "Choose how to install or recover Adamite. The options depend on what's on the disk."
             }
             Self::Partitions => {
                 "Choose a partition or free space, then what to do with it. Nothing changes before you install."
@@ -129,6 +129,27 @@ impl Page {
     pub fn step(self, by: isize) -> Option<Self> {
         let here = Self::QUESTIONS.iter().position(|page| *page == self)?;
         Self::QUESTIONS.get(here.checked_add_signed(by)?).copied()
+    }
+}
+
+pub fn operation_title(page: Page, how: Option<&How>) -> &'static str {
+    if matches!(how, Some(How::Recover(_))) {
+        match page {
+            Page::Confirm => return "Review recovery",
+            Page::Installing => return "Recovering the system",
+            Page::Done => return "Recovery complete",
+            Page::Failed => return "Recovery failed",
+            _ => {}
+        }
+    }
+    page.title()
+}
+
+pub fn done_words(how: Option<&How>) -> &'static str {
+    if matches!(how, Some(How::Recover(_))) {
+        "Restart and remove the installer USB drive as the screen goes black. Check that the system starts normally."
+    } else {
+        TAKE_OUT
     }
 }
 
@@ -245,6 +266,7 @@ pub fn beside_words(disk: Option<&Disk>, way: &Beside, spent: u64) -> (String, S
 /// A way to install, in the list of them.
 pub fn how_words(disk: &Disk, how: &How, spent: u64) -> (String, String) {
     match how {
+        How::Recover(action) => action.words(),
         How::Beside(way) => room_words(way, spent),
         How::Manual(_) => (
             "Change the partitions yourself".into(),
@@ -281,6 +303,9 @@ pub fn smaller(how: Option<&How>) -> Option<&str> {
 
 /// The last warning, and what the last button says.
 pub fn last_words(how: Option<&How>, disk: Option<&Disk>) -> (String, String) {
+    if let Some(How::Recover(action)) = how {
+        return (action.words().1, "Hold to start recovery".into());
+    }
     if let Some(name) = smaller(how) {
         let mut words = format!(
             "{name} will be made smaller. Back up your files first: if the power goes off meanwhile, \
@@ -313,6 +338,7 @@ pub fn last_words(how: Option<&How>, disk: Option<&Disk>) -> (String, String) {
 /// The chosen way, in the summary.
 pub fn chosen_words(disk: Option<&Disk>, how: &How, spent: u64) -> String {
     match how {
+        How::Recover(action) => action.words().0,
         How::Beside(way) => {
             let (title, about) = beside_words(disk, way, spent);
             format!("{title}. {about}")
@@ -330,6 +356,15 @@ pub fn chosen_words(disk: Option<&Disk>, how: &How, spent: u64) -> String {
 
 /// What the progress page says at each `Step`.
 pub fn step_words(how: &How) -> [String; 5] {
+    if let How::Recover(action) = how {
+        return [
+            "Checking the disk and recovery options".into(),
+            action.words().0,
+            action.words().0,
+            action.words().0,
+            "Finishing recovery".into(),
+        ];
+    }
     let making_room = match (smaller(Some(how)), how) {
         (Some(name), _) => format!("Making {name} smaller"),
         (_, How::Manual(_)) => "Changing the partitions".into(),
@@ -338,6 +373,7 @@ pub fn step_words(how: &How) -> [String; 5] {
     let copying = match how {
         How::Erase => "Erasing the disk and copying Adamite",
         How::Beside(_) | How::Manual(_) => "Copying Adamite",
+        How::Recover(_) => unreachable!(),
     };
     [
         "Checking the installation source and disk".into(),

@@ -282,6 +282,7 @@ struct Ui {
     unlocked: RefCell<HashMap<String, String>>,
     hows: RefCell<Vec<How>>,
     how: RefCell<Option<How>>,
+    room_look: Cell<u64>,
     parts: Parts,
     /// The way next to Windows with the most room, which the slider makes smaller.
     room: RefCell<Option<Beside>>,
@@ -299,6 +300,8 @@ struct Ui {
     refuses_adamite: Cell<bool>,
     fields: Fields,
     summary: gtk::Grid,
+    install_options: gtk::Box,
+    done_note: gtk::Label,
     /// Installs from the USB stick instead of downloading. Only where that's possible.
     offline: gtk::CheckButton,
     remember_wifi: gtk::CheckButton,
@@ -456,6 +459,7 @@ pub fn open() {
         unlocked: RefCell::default(),
         hows: RefCell::default(),
         how: RefCell::default(),
+        room_look: Cell::default(),
         parts: parts(),
         room: RefCell::default(),
         fedora_esps: RefCell::default(),
@@ -483,6 +487,8 @@ pub fn open() {
             .column_spacing(18)
             .row_spacing(6)
             .build(),
+        install_options: gtk::Box::new(gtk::Orientation::Vertical, 14),
+        done_note: text(TAKE_OUT),
         offline: gtk::CheckButton::builder().child(&text(OFFLINE)).build(),
         remember_wifi: gtk::CheckButton::builder()
             .child(&text(REMEMBER_WIFI))
@@ -618,7 +624,7 @@ impl Ui {
             .valign(gtk::Align::Center)
             .vexpand(true)
             .build();
-        done.append(&text(TAKE_OUT));
+        done.append(&self.done_note);
         let heading = gtk::Label::builder()
             .label("Your recovery key")
             .xalign(0.0)
@@ -829,9 +835,10 @@ impl Ui {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
         content.append(&self.warnings);
         content.append(&self.summary);
-        content.append(&self.offline);
-        content.append(&self.remember_wifi);
-        content.append(&self.encrypt);
+        self.install_options.append(&self.offline);
+        self.install_options.append(&self.remember_wifi);
+        self.install_options.append(&self.encrypt);
+        content.append(&self.install_options);
         content.append(&badged(&self.start, Button::A));
         page("", &content)
     }
@@ -1366,6 +1373,7 @@ impl Ui {
     fn go_back(self: &Rc<Self>) {
         let page = match self.page.get() {
             Page::Partitions | Page::Size => Some(Page::Space),
+            Page::Confirm if self.recovering() => Some(Page::Space),
             Page::User if self.is_manual() => Some(Page::Partitions),
             Page::User if self.is_beside() => Some(Page::Size),
             page => page.step(-1),
@@ -1381,6 +1389,10 @@ impl Ui {
 
     fn is_beside(&self) -> bool {
         matches!(*self.how.borrow(), Some(How::Beside(_)))
+    }
+
+    fn recovering(&self) -> bool {
+        matches!(*self.how.borrow(), Some(How::Recover(_)))
     }
 
     fn go_on(self: &Rc<Self>) {
@@ -1403,6 +1415,7 @@ impl Ui {
         let page = match self.page.get() {
             Page::Space if self.is_manual() => Some(Page::Partitions),
             Page::Space if self.is_beside() => Some(Page::Size),
+            Page::Space if self.recovering() => Some(Page::Confirm),
             Page::Size => {
                 let way = self.sized();
                 self.how.replace(way.map(How::Beside));
@@ -1486,7 +1499,8 @@ impl Ui {
             Page::Confirm => {
                 // Without the internet, downloading can't work.
                 // Not `is_visible`, which is false until the page shows.
-                if !self.is_online.get() && self.offline.get_visible() {
+                self.install_options.set_visible(!self.recovering());
+                if !self.recovering() && !self.is_online.get() && self.offline.get_visible() {
                     self.offline.set_active(true);
                 }
                 self.fill_summary();
@@ -1496,23 +1510,30 @@ impl Ui {
             Page::Space => self.look_for_room(),
             Page::Partitions => self.open_parts(),
             Page::Size => self.refresh_room(),
+            Page::Done => self
+                .done_note
+                .set_label(done_words(self.how.borrow().as_ref())),
             _ => {}
         }
         // Otherwise GTK moves the focus to the first row of the next page's list, and selects it.
         GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
         self.stack.set_visible_child_name(&page.name());
-        self.title.set_label(page.title());
+        self.title
+            .set_label(operation_title(page, self.how.borrow().as_ref()));
         // Partitioning by hand is part of choosing where to install.
         let counted = if matches!(page, Page::Partitions | Page::Size) {
             Page::Space
         } else {
             page
         };
+        let recovery = self.recovering();
+        let skip = recovery.then_some(Page::User);
         let step = Page::QUESTIONS
             .iter()
+            .filter(|p| Some(**p) != skip)
             .position(|p| *p == counted)
             .filter(|i| *i > 0);
-        let steps = Page::QUESTIONS.len() - 1;
+        let steps = Page::QUESTIONS.len() - 1 - usize::from(recovery);
         self.progress
             .set_label(&step.map_or(String::new(), |i| format!("{i} of {steps}")));
         self.progress.set_visible(step.is_some());
@@ -1728,7 +1749,7 @@ impl Ui {
     }
 
     fn encrypts(&self) -> bool {
-        self.encrypt.get_visible() && self.encrypt.is_active()
+        !self.recovering() && self.encrypt.get_visible() && self.encrypt.is_active()
     }
 
     /// What Adamite's boot partitions take of its room, so that the sizes shown are its own partition's.
@@ -1813,6 +1834,8 @@ impl Ui {
 
     /// The ways to install on the chosen disk. Looking at Windows can take a few seconds.
     fn look_for_room(self: &Rc<Self>) {
+        self.room_look.set(self.room_look.get() + 1);
+        let look = self.room_look.get();
         let Some(disk) = self.disk.borrow().clone() else {
             return;
         };
@@ -1827,19 +1850,19 @@ impl Ui {
             async move {
                 let looked = disk.clone();
                 let unlocked = ui.unlocked.borrow().clone();
-                let (found, fedora_esps) = wait(move || {
+                let (found, fedora_esps, recoveries) = wait(move || {
                     if looked.parts.is_empty() {
-                        return (Ok(Vec::new()), Vec::new());
+                        return (Ok(Vec::new()), Vec::new(), Vec::new());
                     }
                     let found = beside::look(&looked, &unlocked);
                     let mut esps: Vec<u32> = found.iter().flatten().map(|w| w.esp).collect();
                     esps.dedup();
                     esps.retain(|n| install::has_fedora(&looked.partition(*n)).unwrap_or(false));
-                    (found, esps)
+                    (found, esps, crate::recovery::options(&looked))
                 })
                 .await;
-                // Someone went back and chose another disk meanwhile.
-                if ui.disk.borrow().as_ref() != Some(&disk) {
+                // Someone went back, chose another disk or started a newer scan meanwhile.
+                if ui.room_look.get() != look || ui.disk.borrow().as_ref() != Some(&disk) {
                     return;
                 }
                 ui.fedora_esps.replace(fedora_esps);
@@ -1847,15 +1870,17 @@ impl Ui {
                     Ok(ways) => ways.iter().cloned().map(How::Beside).collect(),
                     Err(_) => Vec::new(),
                 };
+                hows.extend(recoveries.into_iter().map(How::Recover));
                 hows.push(How::Erase);
                 hows.push(How::Manual(Layout::new(&disk)));
                 // In free space, nothing gets smaller, so there's nothing to unlock.
                 let free = matches!(&found, Ok(ways) if ways.iter().any(|w| w.shrink.is_none()));
                 let locked = ui.show_locked(&disk, free);
                 match &found {
-                    Err(_) if locked => ui.space_note.set_label(
-                        "To install Adamite next to the system on an encrypted partition, unlock it first.",
-                    ),
+                    Err(why) if locked => ui.space_note.set_label(&format!(
+                        "To install Adamite next to the system on an encrypted partition, unlock it first. \
+                         Adamite can't go next to what's there. {why}"
+                    )),
                     Err(why) => ui
                         .space_note
                         .set_label(&format!("Adamite can't go next to what's there. {why}")),
@@ -2685,6 +2710,7 @@ impl Ui {
         ]
         .into_iter()
         .flatten()
+        .take(if self.recovering() { 2 } else { usize::MAX })
         .enumerate()
         {
             let name = gtk::Label::builder()
@@ -2701,6 +2727,8 @@ impl Ui {
         let how = self.how.borrow().clone();
         let (erased, hold) = last_words(how.as_ref(), disk.as_ref());
         self.start_label.set_label(&hold);
+        self.start
+            .update_property(&[gtk::accessible::Property::Label(&hold)]);
         let mut warnings = vec![erased.as_str()];
         if self.refuses_adamite.get() {
             warnings.push(SECURE_BOOT);
@@ -2722,6 +2750,7 @@ impl Ui {
             return;
         };
         let steps = step_words(&how);
+        let recovering = self.recovering();
         let unlock = match &how {
             How::Beside(Beside {
                 shrink: Some((number, _)),
@@ -2733,6 +2762,17 @@ impl Ui {
                 .cloned(),
             _ => None,
         };
+        let wifi = if !recovering && self.remember_wifi.is_active() {
+            self.wifi_uuid.borrow().clone()
+        } else {
+            None
+        };
+        let source = if recovering || self.offline.is_active() {
+            install::Source::ThisStick
+        } else {
+            install::Source::Download
+        };
+        let recovery_key = (!recovering && self.encrypts()).then(install::recovery_key);
         let choices = Choices {
             disk,
             user: self.fields.user(),
@@ -2740,19 +2780,11 @@ impl Ui {
             variant: variant.id.clone(),
             time_zone: zone.id.clone(),
             hostname: self.fields.hostname.text().into(),
-            wifi: if self.remember_wifi.is_active() {
-                self.wifi_uuid.borrow().clone()
-            } else {
-                None
-            },
-            source: if self.offline.is_active() {
-                install::Source::ThisStick
-            } else {
-                install::Source::Download
-            },
-            how,
-            recovery_key: self.encrypts().then(install::recovery_key),
+            wifi,
+            source,
+            recovery_key,
             unlock,
+            how,
         };
         self.recovery
             .set_label(choices.recovery_key.as_deref().unwrap_or_default());
@@ -2817,6 +2849,7 @@ impl Ui {
     fn show_failure(self: &Rc<Self>, failure: &Failure) {
         let disk = if failure.disk_changed {
             match &*self.how.borrow() {
+                Some(How::Recover(_)) => "Recovery may have changed the disk or firmware.",
                 Some(How::Beside(_) | How::Manual(_)) => "The disk has already been changed.",
                 _ => "The disk has already been erased.",
             }

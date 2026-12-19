@@ -551,7 +551,7 @@ Flickable {
         ColumnLayout {
             spacing: 24
             Item { Layout.fillHeight: true }
-            Label { text: Look.fixed.takeOut }
+            Label { text: page.ui.done ?? "" }
             Card {
                 visible: !!page.ui.recovery
                 Label { text: "Your recovery key"; font.bold: true }
