@@ -14,10 +14,10 @@ run() {
         -v "$PWD:/w" -w /w -v adamite-installer-ui-cargo:/root/.cargo \
         -v adamite-installer-ui-target:/t -e HZ -e ROUNDS -e SHOTS "$@"
 }
-run adamite-installer-bench sh -c '
-    CARGO_TARGET_DIR=/t/gtk cargo build --release --locked
-    cd rune && CARGO_TARGET_DIR=/t/rune cargo build --release --locked
-    cd ../qt && CARGO_TARGET_DIR=/t/qt cargo build --release --locked'
+run adamite-installer-bench sh -ec '
+    CARGO_TARGET_DIR=/t/gtk cargo build --release --locked --no-default-features --features gtk
+    CARGO_TARGET_DIR=/t/rune cargo build --release --locked
+    cd qt && CARGO_TARGET_DIR=/t/qt cargo build --release --locked'
 measure='ln -s /w/pretend.sh /tmp/setup && /tmp/setup && exec dbus-run-session python3 -I bench.py'
 echo "Without a graphics card"
 run adamite-installer-bench sh -c "$measure"

@@ -1,5 +1,19 @@
 # adamite-installer: handoff
 
+## Rune installer
+
+- The default `adamite-installer` binary now uses Rune. `./try.sh` and `./build-iso.sh`
+  build it under the same executable name and Wayland app ID used by Adamite's live session.
+- GTK and Qt are still available for `./bench.sh`. The installer backend is shared; Rune
+  and Qt also use the toolkit-independent screen and input model in `src/model.rs`.
+- On December 21, Rune completed an offline installation on the Adamite live ISO under
+  niri in QEMU. The run used the touchscreen, including the on-screen keyboard. A short
+  hold left both disks blank; a full hold installed to the selected disk and left the
+  second disk blank.
+- Adamite's live ISO gets the installer from `adamite-pkgs`. The next RPM release needs a
+  new vendor archive from the root `Cargo.lock` and a Cargo source replacement for the pinned
+  Rune Git dependency.
+
 ## Changes since 0.5
 
 - In UEFI mode, installation checks that EFI variables are mounted read-write and that `efibootmgr`
@@ -58,9 +72,9 @@
 
 ## Earlier handoff
 
-Status on 2026-12-14: steps 1 to 4 of "Order of work" are done. `build-iso.sh` makes an ISO that starts the
-installer, and it installs Adamite in a VM with only touch, only a controller or only a keyboard. "What the VM
-tests covered" has the details. Nothing has run on real hardware yet.
+This section documents the original GTK installer. On 2026-12-14, steps 1 to 4 of "Order of work" were done.
+The installer from `build-iso.sh` installed Adamite in a VM with only touch, only a controller or only a
+keyboard. "What the VM tests covered" has the details. Nothing had run on real hardware then.
 
 adamite-installer is a graphical installer for [Adamite](https://github.com/lutvzn/adamite) that works with
 touch or a game controller alone, so handheld owners don't need a keyboard or mouse. It asks a few
@@ -105,8 +119,7 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 - **The first version doesn't encrypt.** See "Encryption".
 - **Fedora's installer stays in the boot menu,** for dual boot, encryption and anything unusual.
 - **License: AGPL 3.0 only,** like adamite-greeter, whose code it uses.
-- **No dependencies beyond GTK and libadwaita** without a reason written down here. The ISO has the GTK
-  version. The ones in `rune/` and `qt/` are there to compare toolkits, see "The other two windows".
+- **GTK and libadwaita** were already on the ISO. See "Toolkit comparison" for the Rune and Qt builds.
 
 ## First version
 
@@ -257,7 +270,7 @@ Three things that went wrong before, so don't undo them:
   the session itself now.
 - It has to be console 7. On the first six, logind starts a root shell, which ends our window without an
   error.
-- Without `GSK_DEBUG=full-redraw`, lines of the previous page stay on the screen.
+- GTK needed `GSK_DEBUG=full-redraw` to clear lines from the previous page.
 
 From a slow USB stick, the screen is grey for a few seconds before the window opens (checked with 12 MB/s).
 
@@ -374,11 +387,12 @@ Everything builds in a container, from `Containerfile.dev`. Adamite itself has n
 | `./bench.sh` | Compares the GTK, Rune and Qt versions, with pretend disks. It takes about 10 minutes |
 | `vm/vm.sh` | Starts an ISO or the installed system in a VM without a network, and presses, taps and looks. Its first lines explain it |
 
-The checks, which need `./try.sh` once for the container:
+Build the development container, then run the checks:
 
 ```sh
-podman run --rm --security-opt label=disable -v "$PWD:/w" -w /w -v adamite-installer-cargo:/root/.cargo \
-    adamite-installer-dev sh -c 'cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test'
+podman build -t adamite-installer-dev -f Containerfile.dev .
+podman run --rm --security-opt label=disable -v "$PWD:/w" -w /w -v adamite-installer-ui-cargo:/root/.cargo \
+    adamite-installer-dev sh -c 'cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
 ```
 
 The VM needs `adamite.iso` and `touch.iso` in `~/.cache/adamite-installer-vm`, and the container
@@ -392,23 +406,19 @@ mkdir /run/t && cd /run/t && tar -xf /dev/disk/by-id/virtio-share
 echo 'a password' | ./install target ana 'Ana Souza' br America/Sao_Paulo
 ```
 
-The only crates besides GTK's and libadwaita's are `serde_json`, for the output of `lsblk`, our own
-`adamite-keyboard`, and `unicode-normalization`, which takes the accents off a suggested username. glib did that,
-but the other two windows don't have it.
-
 `build-iso.sh` should become part of the one in the Adamite repository, so that the ISO is only written once. The
 installed system doesn't need the installer.
 
-## The other two windows
+## Toolkit comparison
 
-`rune/` and `qt/` are the same installer with [Rune](https://github.com/anomalyco/rune) and with Qt 6, to compare
-them with GTK. They aren't on the ISO. Each is a crate of its own, so neither adds anything to the GTK version.
+[`Rune`](https://github.com/anomalyco/rune) is the default. The GTK build is available with
+`--no-default-features --features gtk` as `adamite-installer-gtk`. Qt 6 is a separate crate in `qt/`.
 
 - **What they do is in `src/model.rs`,** which knows no toolkit: the pages, the focus, the keys, and when the
   installation starts. Both windows only draw it and pass on what's pressed. `src/ui.rs` still has its own version
   of that, but they share the words (`src/words.rs`) and everything that touches a disk.
 - **Qt needs QML** for what it looks like (`qt/qml/`). The rest of it is Rust, through `cxx-qt`.
-- **Rune has had no release,** so `rune/Cargo.toml` names a commit.
+- **Rune has had no release,** so `Cargo.toml` names a commit.
 - `src/pad.rs` and `src/keys.rs` repeat what `adamite-keyboard` does, because that one needs GTK.
 - They keep passwords in normal memory, which can be swapped out. GTK's password fields use memory that can't.
 
@@ -446,8 +456,7 @@ first was done by deleting `~/.cache` before every start.
 
 Rune's release build takes over 4 minutes after any change, GTK's and Qt's less than one.
 
-Only a keyboard was tried on these two, with pretend disks. Touch, a controller, a screen reader and a real
-installation weren't.
+The December 17 benchmark used a keyboard with pretend disks.
 
 ## Tests it has to pass
 

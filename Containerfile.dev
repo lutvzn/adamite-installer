@@ -1,6 +1,6 @@
 # Everything needed to build, test and try the installer. See "Building and testing" in HANDOFF.md.
 FROM registry.fedoraproject.org/fedora:45
 RUN dnf -y install --setopt=install_weak_deps=False \
-        cargo clippy rustfmt gcc gtk4-devel libadwaita-devel adwaita-icon-theme google-noto-sans-vf-fonts \
+        cargo clippy rustfmt gcc libxkbcommon python3 \
         cage wlr-randr wtype grim mesa-dri-drivers procps-ng cpio file xorriso mtools isomd5sum && \
     dnf clean all

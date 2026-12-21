@@ -10,9 +10,6 @@ OnFailureJobMode=isolate
 WorkingDirectory=/root
 # The second folder turns off GNOME's shortcuts, such as the one that closes a window.
 Environment=HOME=/root LANG=C.UTF-8 GIO_USE_VFS=local XDG_DATA_DIRS=/usr/share/anaconda/window-manager:/usr/share
-# Drawing without the graphics card is fast enough, and can't fail because of its driver. Without
-# full-redraw, lines of the previous page stay on the screen (GTK 4.24.1).
-Environment=GSK_RENDERER=cairo GSK_DEBUG=full-redraw
 # Fedora leaves the driver for most game controllers off the ISO. Its version has to match the kernel.
 ExecStartPre=-/usr/bin/modprobe ff-memless
 ExecStartPre=-/usr/bin/insmod /usr/lib/adamite-installer/%v/xpad.ko.xz

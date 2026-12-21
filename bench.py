@@ -11,8 +11,8 @@ import sys
 import time
 
 APPS = {
-    "GTK": "/t/gtk/release/adamite-installer",
-    "Rune": "/t/rune/release/adamite-installer-rune",
+    "GTK": "/t/gtk/release/adamite-installer-gtk",
+    "Rune": "/t/rune/release/adamite-installer",
     "Qt": "/t/qt/release/adamite-installer-qt",
 }
 ROUNDS = int(os.environ.get("ROUNDS", 10))

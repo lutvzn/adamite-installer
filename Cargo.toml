@@ -4,15 +4,22 @@ version = "0.3.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
+default-run = "adamite-installer"
 
 [features]
-default = ["gtk"]
-# The GTK interface. The ones in rune/ and qt/ leave it out.
+default = ["rune"]
+rune = ["dep:rune"]
+# Keep GTK available for comparison in bench.sh.
 gtk = ["dep:adamite-keyboard", "dep:adw", "dep:gtk"]
 
 [[bin]]
 name = "adamite-installer"
 path = "src/main.rs"
+required-features = ["rune"]
+
+[[bin]]
+name = "adamite-installer-gtk"
+path = "src/gtk_main.rs"
 required-features = ["gtk"]
 
 [dependencies]
@@ -20,8 +27,34 @@ adamite-keyboard = { git = "https://github.com/lutvzn/adamite-keyboard", tag = "
 adw = { package = "libadwaita", version = "0.9", features = ["v1_6"], optional = true }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"], optional = true }
 serde_json = "1"
-# Takes the accents off a suggested username. glib did this, but only the GTK interface has it.
+# Takes the accents off a suggested username.
 unicode-normalization = "0.1"
+
+# Rune has not released yet; use the revision tested by the installer.
+[dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "6302c68f4489fc01457eb3be45df658712b8ad21"
+optional = true
+default-features = false
+features = [
+    "accessibility",
+    "a11y-tree",
+    "cpu-boot",
+    "dbus",
+    "embedded-mono",
+    "embedded-sans",
+    "full-runtime",
+    "icons",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "text-edit",
+    "text-full",
+    "uber-shaders",
+    "virtual-list",
+    "wgsl-compiler",
+]
 
 [profile.release]
 lto = true

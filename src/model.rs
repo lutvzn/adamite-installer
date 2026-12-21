@@ -1445,6 +1445,9 @@ impl Model {
 
     /// Something went away that had the focus.
     fn fix_focus(&mut self) {
+        if self.holding && self.focus != Id::Start {
+            self.hold(false);
+        }
         let rows = self.rows();
         let all = || rows.iter().flatten().copied();
         if all().any(|id| id == self.focus) {
@@ -1711,10 +1714,12 @@ impl Model {
             Key::Left => self.step(Button::Left),
             Key::Right => self.step(Button::Right),
             Key::Enter | Key::Space => {
-                if self.focus == Id::Start {
-                    self.hold(true);
-                } else if !self.enter_down {
-                    self.activate(self.focus);
+                if !self.enter_down {
+                    if self.focus == Id::Start {
+                        self.hold(true);
+                    } else {
+                        self.activate(self.focus);
+                    }
                 }
                 self.enter_down = true;
             }
@@ -1850,6 +1855,11 @@ impl Model {
                 m.install();
             }
         });
+    }
+
+    pub fn cancel_confirmation(&mut self) {
+        self.enter_down = false;
+        self.hold(false);
     }
 
     // The controller and the touch keyboard.
@@ -2024,6 +2034,13 @@ impl Model {
         {
             let swap = Effect::Swap(a.chars[a.start], a.chars[a.now]);
             self.effects.push(swap);
+        }
+    }
+
+    pub fn cancel_key(&mut self, i: usize) {
+        if self.key_down == Some(i) {
+            self.accents = None;
+            self.release_key(i);
         }
     }
 
@@ -2629,6 +2646,29 @@ mod tests {
         assert!(begun.elapsed() >= HOLD - Duration::from_millis(50));
         // Without a time zone nothing is installed. That's the last check before the disk.
         assert_eq!(m.page, Page::Confirm);
+    }
+
+    #[test]
+    fn leaving_start_cancels_the_confirmation_hold() {
+        let mut m = model();
+        m.go(Page::Confirm);
+        m.press(Id::Start);
+        m.key(Key::Enter, true);
+        assert!(m.holding);
+
+        tap(&mut m, Key::Tab);
+        assert_ne!(m.focus(), Id::Start);
+        assert!(!m.holding);
+        tap(&mut m, Key::BackTab);
+        assert_eq!(m.focus(), Id::Start);
+        m.key(Key::Enter, true);
+        assert!(!m.holding, "a held key cannot start a new confirmation");
+
+        m.key(Key::Enter, false);
+        m.key(Key::Enter, true);
+        assert!(m.holding);
+        m.cancel_confirmation();
+        assert!(!m.holding);
     }
 
     #[test]

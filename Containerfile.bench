@@ -1,5 +1,6 @@
-# What Containerfile.dev has, plus what it takes to build rune/ and qt/ and to run bench.sh.
+# What Containerfile.dev has, plus what it takes to compare GTK and Qt with Rune.
 FROM localhost/adamite-installer-dev:latest
 RUN dnf -y install --setopt=install_weak_deps=False \
-        gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel mesa-vulkan-drivers python3 dbus-daemon && \
+        gtk4-devel libadwaita-devel adwaita-icon-theme google-noto-sans-vf-fonts \
+        gcc-c++ lld qt6-qtbase-devel qt6-qtdeclarative-devel mesa-vulkan-drivers dbus-daemon && \
     dnf clean all
