@@ -10,8 +10,8 @@
   niri in QEMU. The run used the touchscreen, including the on-screen keyboard. A short
   hold left both disks blank; a full hold installed to the selected disk and left the
   second disk blank.
-- Adamite's live ISO gets the installer from `adamite-pkgs`. The next RPM release needs a
-  new vendor archive from the root `Cargo.lock` and a Cargo source replacement for the pinned
+- Adamite's live ISO gets the installer from `adamite-pkgs`. Version 0.6.0 is published there
+  with the vendor archive from the root `Cargo.lock` and a Cargo source replacement for the pinned
   Rune Git dependency.
 
 ## Changes since 0.5
