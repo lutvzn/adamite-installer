@@ -2,15 +2,15 @@
 
 use crate::{
     beside::{self, Beside, MIB},
-    disk::Disk,
+    disk::{Disk, Part},
     editor::{Layout, Op},
-    interrupted, luks, network, progress, recovery, source,
+    firmware, interrupted, luks, network, progress, recovery, source,
     user::User,
 };
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, symlink},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -160,6 +160,7 @@ fn run(
     check_hostname(&choices.hostname)?;
     check_layout(&choices.layout, &choices.variant)?;
     check_time_zone(&choices.time_zone)?;
+    firmware::check_install()?;
     unmount()?;
     // bootc reads this from the system it runs on, even when it installs another one. The ISO has none,
     // so Fedora's installer writes one too. This is what Adamite's image has.
@@ -216,6 +217,10 @@ fn run(
     let own_esp = match &choices.how {
         How::Beside(way) => has_fedora(&choices.disk.partition(way.esp))?,
         How::Manual(layout) => {
+            if !layout.is_for(&choices.disk) {
+                return Err("The partition plan belongs to a different disk.".into());
+            }
+            layout.check()?;
             if let Some(number) = layout.kept_esp()
                 && has_fedora(&choices.disk.partition(number))?
             {
@@ -253,6 +258,21 @@ fn run(
         }
     }
     fs::create_dir_all(TARGET).map_err(|e| format!("{TARGET}: {e}"))?;
+    let home = if let How::Manual(layout) = &choices.how
+        && let Some(part) = layout.home_partition()
+    {
+        if choices.recovery_key.is_some() {
+            return Err("Turn off encryption to reuse this separate /home partition.".into());
+        }
+        Some(Home::check(&choices.disk, part, &choices.user)?)
+    } else {
+        None
+    };
+    // Recheck after image preparation and other potentially slow probes.
+    firmware::check_install()?;
+    if home.is_some() && !choices.disk.is_unchanged()? {
+        return Err("The disk changed while checking /home. Choose it again.".into());
+    }
     match &choices.how {
         How::Erase if choices.recovery_key.is_none() => {
             on_step(Step::Copying);
@@ -368,11 +388,14 @@ fn run(
     // /var is shared between all versions of the system, so it isn't part of this one.
     let var = format!("{TARGET}/ostree/deploy/default/var");
     command("mount", &["--bind", &var, text(&root.join("var"))?], None)?;
+    if let Some(home) = &home {
+        home.mount(&root, &choices.user)?;
+    }
     if let Some(profile) = wifi {
         // configure relabels /etc with the installed system's SELinux policy.
         profile.install(&root)?;
     }
-    configure(&root, choices)?;
+    configure(&root, choices, home.is_some())?;
 
     on_step(Step::Finishing);
     unmount()
@@ -934,8 +957,181 @@ fn deployment(target: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// A separate home volume inspected before applying the partition plan. It stays unmounted while
+/// bootc runs. Afterwards we mount it for account setup and save the mount in fstab.
+struct Home {
+    partition: String,
+    uuid: String,
+    filesystem: String,
+    subvolume: Option<u64>,
+}
+
+impl Home {
+    fn check(disk: &Disk, part: &Part, user: &User) -> Result<Self, String> {
+        let mut home = Self {
+            partition: disk.partition(part.number),
+            uuid: String::new(),
+            filesystem: part.fstype.clone(),
+            subvolume: None,
+        };
+        home.uuid = home.identity()?;
+        let options = match home.filesystem.as_str() {
+            "ext4" => "ro,noload,nosuid,nodev,noexec",
+            "btrfs" => "ro,rescue=nologreplay,nosuid,nodev,noexec",
+            _ => return Err("Choose an existing ext4 or Btrfs partition for /home.".into()),
+        };
+        home.mount_at(TARGET, options)?;
+        let checked = (|| {
+            check_home(Path::new(TARGET), user)?;
+            if home.filesystem == "btrfs" {
+                let (ok, devices) = output("btrfs", &["filesystem", "show", "--raw", TARGET])?;
+                if !ok
+                    || !devices
+                        .lines()
+                        .any(|line| line.trim_start().starts_with("Total devices 1 "))
+                {
+                    return Err("A Btrfs /home must be on a single device.".into());
+                }
+                let (ok, id) = output("btrfs", &["inspect-internal", "rootid", TARGET])?;
+                home.subvolume = id.trim().parse().ok().filter(|id| *id > 0 && ok);
+                if home.subvolume.is_none() {
+                    return Err("Couldn't identify the Btrfs home subvolume.".into());
+                }
+            }
+            Ok(home)
+        })();
+        command("umount", &[TARGET], None)?;
+        checked
+    }
+
+    fn identity(&self) -> Result<String, String> {
+        let (ok, uuid) = output(
+            "blkid",
+            &[
+                "-c",
+                "/dev/null",
+                "-s",
+                "UUID",
+                "-o",
+                "value",
+                &self.partition,
+            ],
+        )?;
+        let uuid = uuid.trim();
+        if !ok || !valid_home_uuid(uuid) {
+            return Err("The /home partition doesn't have a usable filesystem UUID.".into());
+        }
+        let filter = format!("UUID={uuid}");
+        let (ok, devices) = output("blkid", &["-c", "/dev/null", "-t", &filter, "-o", "device"])?;
+        let mut devices = devices.lines().map(str::trim);
+        let selected = fs::canonicalize(&self.partition).map_err(|e| format!("/home: {e}"))?;
+        if !ok
+            || devices
+                .next()
+                .and_then(|device| fs::canonicalize(device).ok())
+                != Some(selected)
+            || devices.next().is_some()
+        {
+            return Err(
+                "More than one device has the /home filesystem UUID, or the partition moved."
+                    .into(),
+            );
+        }
+        Ok(uuid.into())
+    }
+
+    fn mount_at(&self, at: &str, options: &str) -> Result<(), String> {
+        command(
+            "mount",
+            &["-t", &self.filesystem, "-o", options, &self.partition, at],
+            None,
+        )
+        .map_err(|_| "Couldn't mount the selected /home partition.".into())
+    }
+
+    fn mount(&self, root: &Path, user: &User) -> Result<(), String> {
+        if self.identity()? != self.uuid {
+            return Err("The /home partition changed. Choose it again.".into());
+        }
+        let home = root.join("var/home");
+        fs::create_dir_all(&home).map_err(|e| format!("/var/home: {e}"))?;
+        if !fs::symlink_metadata(&home).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err("The new system's /var/home isn't a directory.".into());
+        }
+        let mut options = "rw,nosuid,nodev,noexec".to_owned();
+        if let Some(id) = self.subvolume {
+            options.push_str(&format!(",subvolid={id}"));
+        }
+        self.mount_at(text(&home)?, &options)?;
+        check_home(&home, user)?;
+
+        let fstab = root.join("etc/fstab");
+        let contents = match fs::read_to_string(&fstab) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("/etc/fstab: {err}")),
+        };
+        let options = self
+            .subvolume
+            .map_or_else(|| "defaults".into(), |id| format!("subvolid={id}"));
+        let pass = if self.filesystem == "ext4" { 2 } else { 0 };
+        let line = format!(
+            "UUID={} /var/home {} {options} 0 {pass}\n",
+            self.uuid, self.filesystem
+        );
+        let contents = home_fstab(contents, &line)?;
+        write(&fstab, &contents)
+    }
+}
+
+fn valid_home_uuid(uuid: &str) -> bool {
+    uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn check_home(root: &Path, user: &User) -> Result<(), String> {
+    let owner = fs::symlink_metadata(root.join(&user.name))
+        .ok()
+        .filter(|metadata| metadata.is_dir())
+        .map(|metadata| (metadata.uid(), metadata.gid()));
+    match owner {
+        Some(owner) if owner == (user.uid, user.gid) => Ok(()),
+        Some((uid, gid)) => Err(format!(
+            "The existing home for {} uses user ID {uid} and group ID {gid}. \
+             Enter the same IDs on the user page to keep its ownership.",
+            user.name
+        )),
+        None => Err(format!(
+            "This partition doesn't contain an existing home folder for {}. \
+             Choose the correct partition and use the existing username.",
+            user.name
+        )),
+    }
+}
+
+fn home_fstab(mut contents: String, line: &str) -> Result<String, String> {
+    if contents
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .any(|line| matches!(line.split_whitespace().nth(1), Some("/home" | "/var/home")))
+    {
+        return Err("The new system already has a /home mount in /etc/fstab.".into());
+    }
+    if !contents.is_empty() && !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    contents.push_str(line);
+    Ok(contents)
+}
+
 /// Everything bootc leaves out: the user, the keyboard, the time zone and the language.
-fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
+fn configure(root: &Path, choices: &Choices, separate_home: bool) -> Result<(), String> {
     let chroot = |args: &[&str], input| command("chroot", &[&[text(root)?], args].concat(), input);
     let etc = root.join("etc");
     let keymaps = root.join("usr/lib/kbd/keymaps/xkb");
@@ -970,23 +1166,23 @@ fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
         &["groupadd", "--gid", &user.gid.to_string(), "--", &user.name],
         None,
     )?;
-    chroot(
-        &[
-            "useradd",
-            "--uid",
-            &user.uid.to_string(),
-            "--gid",
-            &user.name,
-            "--create-home",
-            "--groups",
-            "wheel",
-            "--comment",
-            &user.full_name,
-            "--",
-            &user.name,
-        ],
-        None,
-    )?;
+    let home = format!("/var/home/{}", user.name);
+    let uid = user.uid.to_string();
+    let mut args = vec!["useradd", "--uid", &uid, "--gid", &user.name];
+    if separate_home {
+        args.extend(["--no-create-home", "--home-dir", &home]);
+    } else {
+        args.push("--create-home");
+    }
+    args.extend([
+        "--groups",
+        "wheel",
+        "--comment",
+        &user.full_name,
+        "--",
+        &user.name,
+    ]);
+    chroot(&args, None)?;
     // useradd left /etc/shadow labeled like /etc. Where SELinux is enforcing, as in the live system,
     // chpasswd may only replace it once it has its own label again.
     relabel(&["/etc"])?;
@@ -996,7 +1192,22 @@ fn configure(root: &Path, choices: &Choices) -> Result<(), String> {
         user.name, user.password
     );
     chroot(&["chpasswd"], Some(&password))?;
-    relabel(&["/etc", "/var"])
+    if separate_home {
+        // The existing home was labeled before creating the account. Don't traverse it twice.
+        chroot(
+            &[
+                "setfiles",
+                "-e",
+                "/var/home",
+                "/etc/selinux/targeted/contexts/files/file_contexts",
+                "/etc",
+                "/var",
+            ],
+            None,
+        )
+    } else {
+        relabel(&["/etc", "/var"])
+    }
 }
 
 /// adamite-greeter and the desktops read XKBLAYOUT, and the text console KEYMAP. Not every layout has a
@@ -1143,6 +1354,22 @@ pub(crate) fn command(program: &str, args: &[&str], input: Option<&str>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_home_without_overriding_existing_mounts() {
+        let existing = "# disk mounts\nUUID=123 /boot ext4 defaults 0 2";
+        let added = "UUID=456 /var/home btrfs subvolid=256 0 0\n";
+        assert_eq!(
+            home_fstab(existing.into(), added),
+            Ok(format!("{existing}\n{added}"))
+        );
+        assert_eq!(home_fstab(String::new(), added), Ok(added.into()));
+        assert!(home_fstab(added.into(), added).is_err());
+        assert!(home_fstab("UUID=123 /home ext4 defaults 0 2\n".into(), added).is_err());
+        assert!(home_fstab(format!("# {added}"), added).is_ok());
+        assert!(valid_home_uuid("f74d5006-5f38-471a-b7ef-da4adda5cce2"));
+        assert!(!valid_home_uuid("../home"));
+    }
 
     #[test]
     fn makes_recovery_keys() {

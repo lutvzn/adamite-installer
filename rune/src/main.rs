@@ -959,9 +959,17 @@ impl Ui {
         let wide = |button: El| button.grow(1.0).w(0.0);
         let Some(open) = &m.card else {
             let rows = Act::ROWS.iter().enumerate().map(|(i, acts)| {
-                let buttons = acts
-                    .iter()
-                    .map(|act| wide(self.button(Id::Act(*act), act.label(), Look::Plain)));
+                let buttons = acts.iter().map(|&act| {
+                    let id = Id::Act(act);
+                    let label = act.label();
+                    if act == Act::Home {
+                        let on = m.selected_home();
+                        let look = if on { Look::Main } else { Look::Plain };
+                        wide(self.button(id, label, look).role("checkbox").checked(on))
+                    } else {
+                        wide(self.button(id, label, Look::Plain))
+                    }
+                });
                 row()
                     .key(format!("acts-{i}"))
                     .w_full()

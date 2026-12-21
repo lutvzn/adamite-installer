@@ -30,6 +30,7 @@ pub const OFFLINE: &str =
     "Install from this USB stick instead of downloading. Experimental, but works offline.";
 pub const ENCRYPT: &str = "Encrypt Adamite. This device's TPM chip unlocks it when it starts, so nobody who takes the \
      disk out can read your files. You get a recovery key at the end.";
+pub const REUSE_HOME: &str = "Reuse for /home";
 pub const NO_WIFI: &str =
     "No Wi-Fi networks found. Connect a cable, or go on without the internet.";
 pub const NO_DISK: &str =
@@ -301,6 +302,42 @@ pub fn smaller(how: Option<&How>) -> Option<&str> {
     }
 }
 
+pub fn reuses_home(how: Option<&How>) -> bool {
+    matches!(how, Some(How::Manual(layout)) if layout.home_partition().is_some())
+}
+
+pub fn encryption_words(how: Option<&How>, encrypts: bool) -> &'static str {
+    if reuses_home(how) {
+        "None. The reused /home partition stays unencrypted. Adamite will also be installed without encryption."
+    } else if encrypts {
+        "With this device's TPM chip, and a recovery key you get at the end."
+    } else {
+        "None. Anyone who has the disk can read your files."
+    }
+}
+
+fn add_home_requirements(words: &mut String, layout: &Layout) {
+    if let Some(home) = layout.home_partition() {
+        words.push_str(
+            "\nUse the existing home folder's username and numeric user and group IDs (UID and GID). \
+             Adamite keeps its ownership.",
+        );
+        if home.fstype == "btrfs" {
+            words.push_str(" The home folder must be in the Btrfs partition's default subvolume.");
+        }
+    }
+}
+
+pub fn partition_note(layout: &Layout) -> String {
+    let mut words = layout
+        .check()
+        .err()
+        .unwrap_or("Ready. Choose Next to go on.")
+        .to_owned();
+    add_home_requirements(&mut words, layout);
+    words
+}
+
 /// The last warning, and what the last button says.
 pub fn last_words(how: Option<&How>, disk: Option<&Disk>) -> (String, String) {
     if let Some(How::Recover(action)) = how {
@@ -348,6 +385,7 @@ pub fn chosen_words(disk: Option<&Disk>, how: &How, spent: u64) -> String {
             for change in layout.describe() {
                 words.push_str(&format!("\n• {change}"));
             }
+            add_home_requirements(&mut words, layout);
             words
         }
         How::Erase => "Erase the whole disk".into(),
@@ -465,6 +503,8 @@ pub fn part_words(layout: &Layout, item: &Piece) -> (String, String) {
                 about.push("Adamite goes here".into());
             } else if layout.is_esp(slot) {
                 about.push("EFI".into());
+            } else if layout.is_home(slot) {
+                about.push("Reused for /home · Resize unavailable".into());
             }
             if slot.number.is_some() && slot.format.is_some() {
                 about.push("Will be erased".into());

@@ -156,8 +156,10 @@ struct Parts {
     delete: gtk::Button,
     root: gtk::Button,
     esp: gtk::Button,
+    home: gtk::ToggleButton,
     table: gtk::Button,
     undo: gtk::Button,
+    measuring: Cell<bool>,
     /// The size and kind of a new partition, or the new size of one.
     card: gtk::Box,
     card_title: gtk::Label,
@@ -204,8 +206,10 @@ fn parts() -> Parts {
         delete: button("Delete"),
         root: button("Install Adamite here"),
         esp: button("Use for EFI"),
+        home: gtk::ToggleButton::builder().label(REUSE_HOME).build(),
         table: button("New partition table"),
         undo: button("Undo all changes"),
+        measuring: Cell::default(),
         card: gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(10)
@@ -306,7 +310,7 @@ struct Ui {
     offline: gtk::CheckButton,
     remember_wifi: gtk::CheckButton,
     wifi_uuid: RefCell<Option<String>>,
-    /// Only there with a TPM 2.0.
+    has_tpm: Cell<bool>,
     encrypt: gtk::CheckButton,
     /// Shows the recovery key when it's done.
     recovery: gtk::Label,
@@ -495,6 +499,7 @@ pub fn open() {
             .visible(false)
             .build(),
         wifi_uuid: RefCell::default(),
+        has_tpm: Cell::default(),
         encrypt: gtk::CheckButton::builder()
             .child(&text(ENCRYPT))
             .active(true)
@@ -1636,7 +1641,8 @@ impl Ui {
                 .await;
                 ui.refuses_adamite.set(refuses);
                 ui.offline.set_visible(offline);
-                ui.encrypt.set_visible(tpm);
+                ui.has_tpm.set(tpm);
+                ui.encrypt.set_visible(ui.can_encrypt());
                 loop {
                     if matches!(ui.page.get(), Page::Welcome | Page::Disk) {
                         let disks = wait(disk::list).await;
@@ -1748,8 +1754,13 @@ impl Ui {
         self.refresh_join();
     }
 
+    fn can_encrypt(&self) -> bool {
+        let how = self.how.borrow();
+        self.has_tpm.get() && !matches!(*how, Some(How::Recover(_))) && !reuses_home(how.as_ref())
+    }
+
     fn encrypts(&self) -> bool {
-        !self.recovering() && self.encrypt.get_visible() && self.encrypt.is_active()
+        self.can_encrypt() && self.encrypt.is_active()
     }
 
     /// What Adamite's boot partitions take of its room, so that the sizes shown are its own partition's.
@@ -2172,7 +2183,8 @@ impl Ui {
         };
         // Short rows, so that the page fits a handheld's screen at 2x scale or more.
         p.actions.append(&row(&[&p.new, &p.resize, &p.delete]));
-        p.actions.append(&row(&[&p.root, &p.esp]));
+        p.actions
+            .append(&row(&[&p.root, &p.esp, p.home.upcast_ref()]));
         p.actions.append(&row(&[&p.table, &p.undo]));
         content.append(&p.actions);
         p.card_title.add_css_class("heading");
@@ -2212,9 +2224,16 @@ impl Ui {
             ui,
             move |_, _| {
                 let p = &ui.parts;
-                if let Some(button) = [&p.new, &p.resize, &p.root, &p.esp, &p.delete]
-                    .into_iter()
-                    .find(|b| b.is_sensitive())
+                if let Some(button) = [
+                    &p.new,
+                    &p.resize,
+                    p.home.upcast_ref(),
+                    &p.root,
+                    &p.esp,
+                    &p.delete,
+                ]
+                .into_iter()
+                .find(|b| b.is_sensitive())
                 {
                     button.grab_focus();
                 }
@@ -2256,6 +2275,31 @@ impl Ui {
         change(&p.delete, Layout::delete);
         change(&p.root, |l, i| l.set_root(l.slots[i].start));
         change(&p.esp, |l, i| l.set_esp(l.slots[i].start));
+        p.home.connect_toggled(glib::clone!(
+            #[strong]
+            ui,
+            move |button| {
+                let Some(Piece::Slot(i)) = ui.chosen_item() else {
+                    return;
+                };
+                let start = {
+                    let layout = ui.parts.layout.borrow();
+                    let Some(layout) = layout.as_ref() else {
+                        return;
+                    };
+                    let slot = &layout.slots[i];
+                    // Refreshing the button after a selection change also emits this signal.
+                    if layout.is_home(slot) == button.is_active() {
+                        return;
+                    }
+                    button.is_active().then_some(slot.start)
+                };
+                if let Some(layout) = ui.parts.layout.borrow_mut().as_mut() {
+                    layout.set_home(start);
+                }
+                ui.refresh_parts();
+            }
+        ));
         p.table.connect_clicked(glib::clone!(
             #[strong]
             ui,
@@ -2330,10 +2374,7 @@ impl Ui {
         }
         let keep = keep.min(items.len().saturating_sub(1));
         p.list.select_row(p.list.row_at_index(keep as i32).as_ref());
-        p.note.set_label(match layout.check() {
-            Ok(()) => "Ready. Choose Next to go on.",
-            Err(why) => why,
-        });
+        p.note.set_label(&partition_note(&layout));
         self.refresh_actions();
         self.refresh_bar();
     }
@@ -2351,13 +2392,19 @@ impl Ui {
         };
         p.new
             .set_sensitive(matches!(item, Some(Piece::Free { .. })));
-        p.resize.set_sensitive(slot.is_some());
-        p.delete.set_sensitive(slot.is_some());
+        p.resize
+            .set_sensitive(slot.is_some_and(|s| !layout.is_home(s)) && !p.measuring.get());
+        p.delete
+            .set_sensitive(slot.is_some_and(|s| !layout.is_home(s)));
         p.root
-            .set_sensitive(slot.is_some_and(|s| !layout.is_root(s)));
+            .set_sensitive(slot.is_some_and(|s| !layout.is_root(s) && !layout.is_home(s)));
         p.esp.set_sensitive(
             slot.is_some_and(|s| layout.can_be_esp(s) && !layout.is_esp(s) && !layout.is_root(s)),
         );
+        let home = slot.is_some_and(|s| layout.is_home(s));
+        p.home
+            .set_sensitive(home || slot.is_some_and(|s| layout.can_be_home(s)));
+        p.home.set_active(home);
         p.table
             .set_sensitive(!(layout.new_table && layout.slots.is_empty()));
         let disk = self.disk.borrow();
@@ -2399,6 +2446,9 @@ impl Ui {
             let layout = self.parts.layout.borrow();
             let layout = layout.as_ref().unwrap();
             let slot = layout.slots[i].clone();
+            if layout.is_home(&slot) {
+                return;
+            }
             let part = layout.part(&slot).cloned();
             (slot, layout.max_size(i), part)
         };
@@ -2414,6 +2464,7 @@ impl Ui {
         };
         let disk = self.disk.borrow().clone().unwrap();
         let partition = disk.partition(part.number);
+        self.parts.measuring.set(true);
         self.parts.resize.set_sensitive(false);
         self.parts
             .note
@@ -2425,7 +2476,14 @@ impl Ui {
             async move {
                 let fstype = part.fstype.clone();
                 let min = wait(move || editor::min_size(&partition, &fstype)).await;
+                ui.parts.measuring.set(false);
                 ui.refresh_actions();
+                let same_slot = ui.parts.layout.borrow().as_ref().is_some_and(|l| {
+                    l.is_for(&disk) && l.slots.get(i) == Some(&slot) && !l.is_home(&slot)
+                });
+                if ui.page.get() != Page::Partitions || ui.parts.card.get_visible() || !same_slot {
+                    return;
+                }
                 match min {
                     Ok(min) => {
                         ui.parts
@@ -2654,13 +2712,15 @@ impl Ui {
             _ => String::new(),
         };
         let disk = self.disk.borrow();
+        let how = self.how.borrow();
+        self.encrypt.set_visible(self.can_encrypt());
         let user = f.user();
         let who = if user.full_name.is_empty() {
             user.name
         } else {
             format!("{} ({})", user.full_name, user.name)
         };
-        let ids = f.own_ids.is_active().then(|| {
+        let ids = (f.own_ids.is_active() || reuses_home(how.as_ref())).then(|| {
             (
                 "User and group ID",
                 format!("{} and {}", user.uid, user.gid),
@@ -2670,7 +2730,7 @@ impl Ui {
             Some(("Disk", disk.as_ref().map(describe).unwrap_or_default())),
             Some((
                 "How",
-                self.how.borrow().as_ref().map_or(String::new(), |how| {
+                how.as_ref().map_or(String::new(), |how| {
                     let spent = match how {
                         How::Beside(way) => self.spent(way),
                         _ => 0,
@@ -2700,12 +2760,7 @@ impl Ui {
             )),
             Some((
                 "Encryption",
-                if self.encrypts() {
-                    "With this device's TPM chip, and a recovery key you get at the end."
-                } else {
-                    "None. Anyone who has the disk can read your files."
-                }
-                .into(),
+                encryption_words(how.as_ref(), self.encrypts()).into(),
             )),
         ]
         .into_iter()
@@ -2724,7 +2779,6 @@ impl Ui {
             value.set_hexpand(true);
             self.summary.attach(&value, 1, i as i32, 1, 1);
         }
-        let how = self.how.borrow().clone();
         let (erased, hold) = last_words(how.as_ref(), disk.as_ref());
         self.start_label.set_label(&hold);
         self.start

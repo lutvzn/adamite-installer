@@ -7,6 +7,47 @@ use std::{
     process::{Command, Stdio},
 };
 
+const EFIVARS: &str = "/sys/firmware/efi/efivars";
+const EFI_UNAVAILABLE: &str = "UEFI boot entries can't be written from this session. \
+    Restart the installer in UEFI mode with firmware variables available.";
+
+/// BIOS installs don't create a firmware entry. In UEFI mode check the runtime services without
+/// writing a probe variable or changing the boot order.
+pub(crate) fn check_install() -> Result<(), String> {
+    if Path::new("/sys/firmware/efi/fw_platform_size").is_file() {
+        check_access()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_access() -> Result<(), String> {
+    let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
+    if !writable_efivars(&mounts) || command("efibootmgr", &[], None).is_err() {
+        return Err(EFI_UNAVAILABLE.into());
+    }
+    Ok(())
+}
+
+fn writable_efivars(mounts: &str) -> bool {
+    let rw = |options: &str| options.split(',').any(|option| option == "rw");
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let mut mount = mount.split_whitespace().skip(4);
+            if mount.next()? != EFIVARS {
+                return None;
+            }
+            let access = mount.next()?;
+            let mut filesystem = filesystem.split_whitespace();
+            let kind = filesystem.next()?;
+            let options = filesystem.nth(1)?;
+            Some(kind == "efivarfs" && rw(access) && rw(options))
+        })
+        .next_back()
+        .unwrap_or(false)
+}
+
 struct Known {
     label: &'static str,
     loader: &'static str,
@@ -358,6 +399,20 @@ mod tests {
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn checks_both_mount_and_filesystem_access() {
+        let entry = |mount, superblock| {
+            format!("22 21 0:14 / {EFIVARS} {mount} shared:1 - efivarfs efivarfs {superblock}\n")
+        };
+        let rw = entry("rw,nosuid,nodev", "rw");
+        assert!(writable_efivars(&rw));
+        assert!(!writable_efivars(""));
+        assert!(!writable_efivars(&entry("ro", "rw")));
+        assert!(!writable_efivars(&entry("rw", "ro")));
+        assert!(!writable_efivars(&rw.replace("efivarfs", "tmpfs")));
+        assert!(!writable_efivars(&(rw + &entry("ro", "rw"))));
+    }
 
     const UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
     const OTHER: &str = "fedcba98-7654-3210-fedc-ba9876543210";

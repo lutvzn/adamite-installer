@@ -7,6 +7,7 @@ podman build -q -t adamite-installer-dev -f Containerfile.dev . >/dev/null
 # The security options only let GTK sandbox its image loaders inside the container.
 podman run --rm --init --tz=local \
     --security-opt label=disable --security-opt seccomp=unconfined --security-opt unmask=ALL \
+    --security-opt mask=/sys/firmware/efi \
     -v "$PWD:/w" -w /w -v adamite-installer-cargo:/root/.cargo \
     -v "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:/run/desktop" -e PRETEND \
     adamite-installer-dev sh -c '

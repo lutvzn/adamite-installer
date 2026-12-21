@@ -66,6 +66,7 @@ pub struct Layout {
     pub slots: Vec<Slot>,
     pub root: Option<u64>,
     pub esp: Option<u64>,
+    home: Option<u64>,
 }
 
 /// One line of the list: a partition, or free space.
@@ -125,6 +126,7 @@ impl Layout {
             was,
             new_table: false,
             root: None,
+            home: None,
         }
     }
 
@@ -203,12 +205,46 @@ impl Layout {
         matches!(self.fstype(slot).as_str(), "vfat" | "FAT")
     }
 
+    pub fn is_home(&self, slot: &Slot) -> bool {
+        self.home == Some(slot.start)
+    }
+
+    pub fn can_be_home(&self, slot: &Slot) -> bool {
+        !self.is_root(slot)
+            && !self.is_esp(slot)
+            && slot.format.is_none()
+            && self.part(slot).is_some_and(|part| {
+                part.start == slot.start
+                    && part.size == slot.size
+                    && matches!(part.fstype.as_str(), "ext4" | "btrfs")
+            })
+    }
+
+    pub fn set_home(&mut self, start: Option<u64>) {
+        if start.is_none()
+            || self
+                .slots
+                .iter()
+                .any(|slot| start == Some(slot.start) && self.can_be_home(slot))
+        {
+            self.home = start;
+        }
+    }
+
+    pub fn home_partition(&self) -> Option<&Part> {
+        self.slots
+            .iter()
+            .find(|slot| self.is_home(slot) && self.can_be_home(slot))
+            .and_then(|slot| self.part(slot))
+    }
+
     /// Erases the partition table, and everything with it.
     pub fn new_table(&mut self) {
         self.new_table = true;
         self.slots.clear();
         self.root = None;
         self.esp = None;
+        self.home = None;
     }
 
     pub fn delete(&mut self, i: usize) {
@@ -218,6 +254,9 @@ impl Layout {
         }
         if self.is_esp(&slot) {
             self.esp = None;
+        }
+        if self.is_home(&slot) {
+            self.home = None;
         }
     }
 
@@ -240,12 +279,18 @@ impl Layout {
     }
 
     pub fn resize(&mut self, i: usize, size: u64) {
+        if self.is_home(&self.slots[i]) {
+            return;
+        }
         let max = self.max_size(i);
         self.slots[i].size = (size / MIB * MIB).min(max);
     }
 
     /// Adamite goes here, which erases it. The one that was chosen before stays as it was.
     pub fn set_root(&mut self, start: u64) {
+        if self.home == Some(start) {
+            return;
+        }
         if let Some(old) = self.root.take()
             && let Some(slot) = self.slots.iter_mut().find(|s| s.start == old)
             && slot.number.is_some()
@@ -262,7 +307,9 @@ impl Layout {
     }
 
     pub fn set_esp(&mut self, start: u64) {
-        self.esp = Some(start);
+        if self.home != Some(start) {
+            self.esp = Some(start);
+        }
     }
 
     /// The first thing that keeps Adamite from being installed.
@@ -283,11 +330,14 @@ impl Layout {
         if !self.can_be_esp(esp) {
             return Err("The EFI partition has to be FAT.");
         }
+        if self.home.is_some() && self.home_partition().is_none() {
+            return Err("Choose a separate, unchanged ext4 or Btrfs partition for /home.");
+        }
         Ok(())
     }
 
     pub fn changed(&self) -> bool {
-        self.new_table || !self.ops().is_empty()
+        self.home.is_some() || self.new_table || !self.ops().is_empty()
     }
 
     /// The changes, in the order in which they are made.
@@ -420,6 +470,12 @@ impl Layout {
                     }
                 })
             })
+            .chain(self.home_partition().map(|home| {
+                format!(
+                    "Reuse {} for /home without formatting it",
+                    name(home.number)
+                )
+            }))
             .collect()
     }
 }
@@ -592,6 +648,46 @@ mod tests {
             layout.check(),
             Err("Adamite's partition needs at least 32 GB.")
         );
+    }
+
+    #[test]
+    fn reuses_home_without_scheduling_partition_changes() {
+        let mut disk = windows();
+        disk.parts[3].fstype = "ext4".into();
+        let mut layout = Layout::new(&disk);
+        let home = layout.slots[3].start;
+        layout.set_root(layout.slots[2].start);
+        let without_home = layout.ops();
+
+        layout.set_home(Some(home));
+        assert_eq!(layout.home_partition(), Some(&disk.parts[3]));
+        assert_eq!(layout.check(), Ok(()));
+        assert_eq!(layout.ops(), without_home);
+        assert_eq!(
+            layout.describe().last().unwrap(),
+            "Reuse partition 4 (Windows recovery environment) for /home without formatting it"
+        );
+        layout.resize(3, 200 * MIB);
+        layout.set_root(home);
+        layout.set_esp(home);
+        assert_eq!(layout.ops(), without_home);
+
+        layout.set_home(None);
+        layout.resize(3, 200 * MIB);
+        layout.set_home(Some(home));
+        assert!(
+            layout.home_partition().is_none(),
+            "a resized partition cannot be reused"
+        );
+
+        let mut layout = Layout::new(&disk);
+        layout.set_home(Some(home));
+        layout.delete(3);
+        assert!(layout.home.is_none());
+        let mut layout = Layout::new(&disk);
+        layout.set_home(Some(home));
+        layout.new_table();
+        assert!(layout.home.is_none());
     }
 
     #[test]

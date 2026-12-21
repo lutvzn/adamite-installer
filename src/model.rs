@@ -121,6 +121,7 @@ pub enum Act {
     Delete,
     Root,
     Esp,
+    Home,
     Table,
     Undo,
 }
@@ -129,7 +130,7 @@ impl Act {
     /// Short rows, so that the page fits a handheld's screen at 2x scale or more.
     pub const ROWS: [&[Self]; 3] = [
         &[Self::New, Self::Resize, Self::Delete],
-        &[Self::Root, Self::Esp],
+        &[Self::Root, Self::Esp, Self::Home],
         &[Self::Table, Self::Undo],
     ];
 
@@ -140,6 +141,7 @@ impl Act {
             Self::Delete => "Delete",
             Self::Root => "Install Adamite here",
             Self::Esp => "Use for EFI",
+            Self::Home => REUSE_HOME,
             Self::Table => "New partition table",
             Self::Undo => "Undo all changes",
         }
@@ -710,7 +712,7 @@ impl Model {
             Id::Power => self.is_question(),
             Id::RememberWifi => self.active_wifi.is_some() && !self.is_recovery(),
             Id::Offline => self.can_offline && !self.is_recovery(),
-            Id::Encrypt => self.has_tpm && !self.is_recovery(),
+            Id::Encrypt => self.has_tpm && !self.is_recovery() && !reuses_home(self.how.as_ref()),
             Id::SaveExport => {
                 self.disk.is_some()
                     && (self.page == Page::Failed
@@ -761,11 +763,12 @@ impl Model {
         };
         match act {
             Act::New => matches!(item, Some(Piece::Free { .. })),
-            Act::Resize => slot.is_some() && !self.measuring,
-            Act::Delete => slot.is_some(),
-            Act::Root => slot.is_some_and(|s| !layout.is_root(s)),
+            Act::Resize => slot.is_some_and(|s| !layout.is_home(s)) && !self.measuring,
+            Act::Delete => slot.is_some_and(|s| !layout.is_home(s)),
+            Act::Root => slot.is_some_and(|s| !layout.is_root(s) && !layout.is_home(s)),
             Act::Esp => slot
                 .is_some_and(|s| layout.can_be_esp(s) && !layout.is_esp(s) && !layout.is_root(s)),
+            Act::Home => slot.is_some_and(|s| layout.is_home(s) || layout.can_be_home(s)),
             Act::Table => !(layout.new_table && layout.slots.is_empty()),
             Act::Undo => (self.disk.as_ref()).is_some_and(|d| *layout != Layout::new(d)),
         }
@@ -1052,7 +1055,7 @@ impl Model {
     }
 
     pub fn encrypts(&self) -> bool {
-        !self.is_recovery() && self.has_tpm && self.encrypt
+        self.shows(Id::Encrypt) && self.encrypt
     }
 
     /// What Adamite's boot partitions take of its room, so that the sizes shown are its own partition's.
@@ -1094,7 +1097,7 @@ impl Model {
             return summary;
         }
         summary.push(("User", who));
-        if self.own_ids {
+        if self.own_ids || reuses_home(self.how.as_ref()) {
             let ids = format!("{} and {}", user.uid, user.gid);
             summary.push(("User and group ID", ids));
         }
@@ -1104,11 +1107,7 @@ impl Model {
         } else {
             "Downloaded while installing. Needs the internet."
         };
-        let encryption = if self.encrypts() {
-            "With this device's TPM chip, and a recovery key you get at the end."
-        } else {
-            "None. Anyone who has the disk can read your files."
-        };
+        let encryption = encryption_words(self.how.as_ref(), self.encrypts());
         summary.extend([
             ("Device name", self.text(Field::Hostname).into()),
             ("Keyboard", keyboard),
@@ -1247,6 +1246,13 @@ impl Model {
         self.pieces().get(self.chosen(List::Parts)?).copied()
     }
 
+    pub fn selected_home(&self) -> bool {
+        let (Some(layout), Some(Piece::Slot(i))) = (&self.layout, self.chosen_piece()) else {
+            return false;
+        };
+        layout.is_home(&layout.slots[i])
+    }
+
     /// The disk from left to right, in a bar this wide and in the colors of the list.
     pub fn parts_bar(&self, width: f64) -> Vec<Segment> {
         let (Some(layout), Some(disk)) = (&self.layout, &self.disk) else {
@@ -1280,11 +1286,7 @@ impl Model {
         let Some(layout) = &self.layout else {
             return;
         };
-        self.part_note = match layout.check() {
-            Ok(()) => "Ready. Choose Next to go on.",
-            Err(why) => why,
-        }
-        .into();
+        self.part_note = partition_note(layout);
         let last = self.len(List::Parts).saturating_sub(1);
         let cursor = self.cursor(List::Parts);
         let at = cursor.chosen.unwrap_or(0).min(last);
@@ -1310,7 +1312,12 @@ impl Model {
                     match act {
                         Act::Delete => layout.delete(i),
                         Act::Root => layout.set_root(start),
-                        _ => layout.set_esp(start),
+                        Act::Esp => layout.set_esp(start),
+                        Act::Home => {
+                            let set = !layout.is_home(&layout.slots[i]);
+                            layout.set_home(set.then_some(start));
+                        }
+                        Act::New | Act::Resize | Act::Undo | Act::Table => unreachable!(),
                     }
                 }
             }
@@ -1355,6 +1362,7 @@ impl Model {
             return self.open_card(Edit::Resize(i), title, MIN_PART, max, slot.size);
         };
         let partition = disk.partition(part.number);
+        let seq = disk.seq;
         self.measuring = true;
         self.part_note = "Looking at how small it can get…".into();
         self.wait(
@@ -1362,8 +1370,15 @@ impl Model {
             move |m, min| {
                 m.measuring = false;
                 // Something else was done meanwhile.
-                let now = m.layout.as_ref().and_then(|l| l.slots.get(i));
-                if m.page != Page::Partitions || m.card.is_some() || now != Some(&slot) {
+                let now = m
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.slots.get(i).filter(|current| !l.is_home(current)));
+                if m.page != Page::Partitions
+                    || m.card.is_some()
+                    || m.disk.as_ref().map(|disk| disk.seq) != Some(seq)
+                    || now != Some(&slot)
+                {
                     return;
                 }
                 match min {
@@ -1548,10 +1563,17 @@ impl Model {
             List::Layout => Id::List(List::Variant),
             List::Region => Id::List(List::City),
             List::Locked => Id::Field(Field::Unlock),
-            List::Parts => [Act::New, Act::Resize, Act::Root, Act::Esp, Act::Delete]
-                .into_iter()
-                .find(|act| self.can_act(*act))
-                .map_or(Id::List(list), Id::Act),
+            List::Parts => [
+                Act::New,
+                Act::Resize,
+                Act::Home,
+                Act::Root,
+                Act::Esp,
+                Act::Delete,
+            ]
+            .into_iter()
+            .find(|act| self.can_act(*act))
+            .map_or(Id::List(list), Id::Act),
             List::Wifi => match self.joinable() {
                 Some(wifi) if wifi.secured => Id::Field(Field::Wifi),
                 Some(_) => return self.join(),
@@ -2717,6 +2739,62 @@ mod tests {
             assert!(piece.start >= end && piece.size >= 8.0);
             end = piece.start + piece.size;
         }
+    }
+
+    #[test]
+    fn reusing_home_locks_resize_and_turns_off_install_encryption() {
+        let mut m = model();
+        let mut disk = disk(1);
+        disk.parts[1].fstype = "btrfs".into();
+        m.disk = Some(disk);
+        m.has_tpm = true;
+        m.go(Page::Partitions);
+
+        let home = Id::Act(Act::Home);
+        let resize = Id::Act(Act::Resize);
+        assert!(!m.can(home), "the EFI partition is selected first");
+        let row = m
+            .pieces()
+            .iter()
+            .position(|p| *p == Piece::Slot(1))
+            .unwrap();
+        m.press_row(List::Parts, row);
+        assert!(m.can(home) && m.can(resize));
+        m.press(home);
+        assert!(m.selected_home() && !m.can(resize));
+        assert!(!m.can(Id::Act(Act::Delete)) && !m.can(Id::Act(Act::Root)));
+        assert!(m.lines(List::Parts)[row].about.contains("/home"));
+        assert!(m.part_note.contains("UID and GID"));
+        assert!(m.part_note.contains("default subvolume"));
+        m.press_row(List::Parts, row);
+        assert_eq!(m.focus(), home);
+        m.pad(pad::Event::Press(Button::A));
+        assert!(!m.selected_home() && m.can(resize));
+        tap(&mut m, Key::Enter);
+        assert!(m.selected_home());
+
+        m.press_row(List::Parts, m.len(List::Parts) - 1);
+        m.press(Id::Act(Act::New));
+        m.press(Id::CardOk);
+        m.press(Id::Next);
+        assert_eq!(m.page, Page::User);
+        m.go(Page::Confirm);
+        assert!(m.encrypt && !m.shows(Id::Encrypt) && !m.encrypts());
+        assert_eq!(m.recovery_key_for(m.how.as_ref().unwrap()), None);
+        let summary = m.summary();
+        assert!(summary.iter().any(|(name, value)| *name == "How"
+            && value.contains("for /home")
+            && value.contains("UID and GID")));
+        assert!(summary.contains(&("User and group ID", "1000 and 1000".into())));
+        assert!(summary.iter().any(|(name, value)| *name == "Encryption"
+            && value.contains("/home partition stays unencrypted")));
+
+        m.go(Page::Partitions);
+        m.press_row(List::Parts, row);
+        m.press(home);
+        m.press(Id::Next);
+        m.go(Page::Confirm);
+        assert!(m.shows(Id::Encrypt) && m.encrypts());
     }
 
     #[test]

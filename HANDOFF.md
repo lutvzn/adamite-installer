@@ -1,5 +1,18 @@
 # adamite-installer: handoff
 
+## Changes since 0.5
+
+- In UEFI mode, installation checks that EFI variables are mounted read-write and that `efibootmgr`
+  can read them before changing any partitions. Restoring a firmware entry checks this too. The
+  check never creates a probe variable or changes the boot order.
+- The manual partition editor can reuse an existing ext4 or single-device Btrfs partition as `/home`.
+  It keeps the partition and existing file ownership, and records the mount at `/var/home` by UUID.
+  For Btrfs it uses the current default subvolume and records its ID. Use the existing username,
+  UID and GID. This option can't be combined with encryption of the new system.
+- QEMU verified that read-only EFI variables and a mismatched home UID stop installation before
+  partition changes. Both ext4 and Btrfs home volumes mounted after reboot with SELinux enforcing
+  and the original file contents and ownership.
+
 ## Changes for 0.5
 
 - **Installation and recovery** shows the available actions after you choose a disk. Recovery skips

@@ -310,10 +310,16 @@ Flickable {
                         model: parent.modelData
                         Button {
                             required property var modelData
+                            readonly property bool home: name === "Act(Home)"
                             Layout.fillWidth: true
                             Layout.preferredWidth: 1
                             name: modelData.id
                             label: modelData.label
+                            look: home && Accessible.checked ? "main" : ""
+                            Accessible.role: home ? Accessible.CheckBox : Accessible.Button
+                            Accessible.checkable: home
+                            Accessible.checked: home && (page.ui.partHome ?? false)
+                            Accessible.onToggleAction: if (home) App.press(name)
                         }
                     }
                 }

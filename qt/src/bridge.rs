@@ -357,7 +357,7 @@ fn draw(m: &Model, lists: &mut HashMap<&'static str, (Vec<Line>, usize)>) -> Val
         Page::Disk => json!({"noDisks": m.has_no_disks()}),
         Page::Space => json!({"note": m.space_note, "unlock": m.unlock_label}),
         Page::Partitions => json!({
-            "note": m.part_note,
+            "note": m.part_note, "partHome": m.selected_home(),
             // So that the bar is drawn again.
             "bar": m.parts_bar(1000.0).iter().map(|p| p.start + p.size).collect::<Vec<_>>(),
             "card": m.card.as_ref().map(|c| json!({

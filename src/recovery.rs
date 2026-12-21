@@ -115,6 +115,7 @@ pub(crate) fn run(
     match action {
         Recovery::Interrupted { esp, original } => finish_switch(disk, *esp, *original, step),
         Recovery::Firmware { esp, uuid, label } => {
+            firmware::check_access()?;
             // Read the loader and current firmware state again; the row may be stale.
             let entry = mounted(&disk.partition(*esp), FAT_RO, |mount| {
                 let (current_uuid, entries) = firmware::missing(disk, *esp, mount)?;
