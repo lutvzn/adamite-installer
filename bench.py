@@ -146,6 +146,8 @@ def visit(app):
     time.sleep(2)
     took["Memory, first page (MB)"] = memory(pid)
     took["Processor, doing nothing (%)"] = busy(pid, 5)
+    press("Return")  # The network page has several focusable controls in every frontend.
+    time.sleep(1)
     delays = [(pictures(at)[0] - at) * 1000 for at in [press("Tab") for _ in range(11)][1:]]
     took["Key to picture (ms)"] = statistics.median(delays)
     press("Escape")
@@ -154,7 +156,7 @@ def visit(app):
     cage, pid, _ = start(app)
     press("Return")
     time.sleep(1)
-    press("Back", "Back", "Back")
+    press(*(["Back"] * (2 if app == "Rune" else 3)))
     rates = []
     for i in range(6):
         moving = pictures(press("space"))

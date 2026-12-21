@@ -11,8 +11,8 @@ use adamite_installer::model::{
     Act, Effect, Field, Id, Key, Line, List, Model, NetIcon, Segment, Slider,
 };
 use adamite_installer::words::{
-    CONTROLS, ENCRYPT, HOLD, INTRO, KEEP_KEY, KEY_SAVED, KINDS, NO_DISK, NO_WIFI, NOTHING_YET,
-    OFFLINE, Page, REMEMBER_WIFI, WAIT, done_words, operation_title,
+    CONTROLS, ENCRYPT, HOLD, INTRO, KEEP_KEY, KEY_SAVED, KINDS, NO_DISK, NO_WIFI, OFFLINE, Page,
+    REMEMBER_WIFI, WAIT, done_words, operation_title,
 };
 use rune::tok::TextStyle;
 use rune::{
@@ -96,7 +96,7 @@ fn wake() {
 }
 
 fn start() -> Ui {
-    let model = Model::new(wake);
+    let model = Model::new(wake).without_power_menu();
     let edits = Field::ALL.map(|field| {
         let mut edit = TextEdit::new(model.text(field));
         edit.set_secure(field.is_secret());
@@ -564,58 +564,61 @@ fn bar(pieces: &[Segment], radius: f32) -> El {
 fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let m = &ui.model;
     let (width, height) = cx.window_size();
-    let title = col()
-        .grow(1.0)
-        .shrink()
-        .items_center()
-        .child(
-            words(operation_title(m.page, m.how()), 22.0, 700.0, *TEXT)
-                .truncate()
-                .role("heading"),
-        )
-        .children(Some(m.progress()).filter(|p| !p.is_empty()).map(dim));
-    let power = m.shows(Id::Power).then(|| {
-        ui.control(Id::Power, "Power", 16.0)
-            .h(54.0)
-            .px(14.0)
-            .gap(8.0)
-            .fill(*BUTTON)
-            .child(words("Power", 20.0, 700.0, *TEXT))
-            .child(ui.icon("power", 24.0, *TEXT))
-    });
+    // Scale the menu to the window, leaving the page scrollable on short screens.
+    // Opening the keyboard gives the menu less room without shrinking its text or controls.
+    let scale = (width / 1000.0).min(height / 760.0).clamp(0.8, 2.0);
+    let keyboard_height = if m.keys_open {
+        (height * 200.0 / 540.0).round()
+    } else {
+        0.0
+    };
+    let available = height - keyboard_height;
+    let inset = (18.0 * scale).min(width.min(available) / 8.0);
+    let menu_width = ((width - 2.0 * inset) / scale).min(900.0);
+    let max_height = if m.page == Page::Welcome {
+        510.0
+    } else {
+        720.0
+    };
+    let menu_height = ((available - 2.0 * inset) / scale).min(max_height);
     let typing = m.keys_open;
     let keyboard = ui
         .bar_button(Id::Keyboard, "Keyboard", Look::Plain, typing.then_some("B"))
         .map(|b| if typing { b.fill(*CHOSEN) } else { b });
-    let bar = row()
-        .w_full()
-        .min_h(70.0)
-        .px(14.0)
-        .gap(12.0)
-        .items_center()
-        .children(ui.bar_button(Id::Back, "Back", Look::Plain, (!typing).then_some("B")))
-        .child(title)
-        .children(keyboard)
-        .children(ui.bar_button(Id::Next, "Next", Look::Main, Some("menu")))
-        .children(power);
-    let footer = Some(m.battery_label()).filter(|b| !b.is_empty()).map(|b| {
-        let footer = row().w_full().min_h(62.0).px(14.0).items_center();
-        footer.child(dim(b))
+    let back = ui.bar_button(Id::Back, "Back", Look::Plain, (!typing).then_some("B"));
+    let next = ui.bar_button(Id::Next, "Next", Look::Main, Some("menu"));
+    let buttons = (back.is_some() || keyboard.is_some() || next.is_some()).then(|| {
+        row()
+            .w_full()
+            .center()
+            .flex_wrap()
+            .gap(12.0)
+            .children(back)
+            .children(keyboard)
+            .children(next)
     });
+    let progress = m.progress();
+    let header = col()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            words(operation_title(m.page, m.how()), 24.0, 700.0, *TEXT)
+                .truncate()
+                .role("heading"),
+        )
+        .children((!progress.is_empty()).then(|| dim(progress)))
+        .children(buttons);
     let about = m.page.about();
-    let inner = (width.min(900.0) - 36.0).max(0.0);
     let page = col()
         .key(m.page.name())
         .w_full()
-        .max_w(900.0)
-        .self_center()
         .grow(1.0)
         .px(18.0)
-        .pt(6.0)
-        .pb(14.0)
+        .py(8.0)
         .gap(12.0)
         .children((!about.is_empty()).then(|| plain(about)))
-        .children(ui.page(inner));
+        .children(ui.page((menu_width - 36.0).max(0.0)));
     let scroll = col()
         .key("page")
         .w_full()
@@ -624,30 +627,33 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(page);
-    // On a large screen everything stays together, instead of the buttons going to the corners.
-    let middle = col()
-        .w_full()
-        .max_w(1100.0)
-        .max_h(760.0)
-        .grow(1.0)
-        .h(0.0)
-        .min_h(0.0)
-        .child(bar)
-        .child(scroll)
-        .children(footer);
+    let menu = col()
+        .absolute(
+            (width - menu_width * scale) / 2.0,
+            (available - menu_height * scale) / 2.0,
+        )
+        .size(menu_width, menu_height)
+        .origin(0.0, 0.0)
+        .scale(scale)
+        .scale_motion(Anim::INSTANT)
+        .gap(14.0)
+        .child(header)
+        .child(scroll);
     let screen = col()
         .w_full()
         .grow(1.0)
         .h(0.0)
         .min_h(0.0)
-        .center()
-        .child(middle);
+        .clip_soft(0.0)
+        .child(menu);
     col()
         .size(width, height)
         .fill(*BACKGROUND)
         .child(screen)
-        .children(m.keys_open.then(|| ui.keyboard(width, height)))
-        .children(m.power_menu.then(|| ui.power()))
+        .children(
+            m.keys_open
+                .then(|| ui.keyboard(width, keyboard_height, scale)),
+        )
 }
 
 impl Ui {
@@ -1093,44 +1099,9 @@ impl Ui {
         parts
     }
 
-    /// Covers the whole window.
-    fn power(&self) -> El {
-        let choices = [
-            (Id::PowerOff, "power", "Power off"),
-            (Id::Reboot, "restart", "Restart"),
-            (Id::Sleep, "moon", "Sleep"),
-        ];
-        let choices = choices.map(|(id, picture, label)| {
-            self.control(id, label, 14.0)
-                .size(140.0, 140.0)
-                .fill(*BUTTON)
-                .child(
-                    col()
-                        .items_center()
-                        .gap(12.0)
-                        .child(self.icon(picture, 48.0, *TEXT))
-                        .child(heading(label)),
-                )
-        });
-        col()
-            .key("power-menu")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(*BACKGROUND)
-            .center()
-            .gap(24.0)
-            .role("dialog")
-            .label("Power")
-            .child(plain(NOTHING_YET))
-            .child(row().gap(12.0).children(choices))
-            .child(self.button(Id::Cancel, "Cancel", Look::Plain))
-    }
-
     /// As wide as the window, with keys the same size as in adamite-keyboard.
-    fn keyboard(&self, width: f32, height: f32) -> El {
+    fn keyboard(&self, width: f32, tall: f32, scale: f32) -> El {
         let m = &self.model;
-        let tall = (height * 200.0 / 540.0).round();
         let (gap, step) = (6.0, (width - 6.0) / COLUMNS as f32);
         let high = (tall - gap) / 4.0;
         let here = m.keys.here().filter(|_| m.has_pad && m.ring);
@@ -1138,15 +1109,17 @@ impl Ui {
         let faces = keys.iter().enumerate().map(|(i, key)| {
             let shift = key.what == What::Shift;
             let locked = m.keys.shift == Shift::Locked;
+            let label = |s, size| words(s, size * scale, 500.0, *TEXT);
+            let icon = |name, color| self.icon(name, 26.0 * scale, color);
             let face = match key.what {
-                What::Char(c) => words(c.to_string(), 22.0, 500.0, *TEXT),
+                What::Char(c) => label(c.to_string(), 22.0),
                 What::Space => el(),
-                What::Backspace => self.icon("backspace", 26.0, *TEXT),
-                What::Enter => self.icon("enter", 26.0, *TEXT),
-                What::Shift if locked => self.icon("shift-lock", 26.0, *ACCENT),
-                What::Shift => self.icon("shift", 26.0, *TEXT),
-                What::Page if m.keys.is_symbols() => words("abc", 18.0, 500.0, *TEXT),
-                What::Page => words("123", 18.0, 500.0, *TEXT),
+                What::Backspace => icon("backspace", *TEXT),
+                What::Enter => icon("enter", *TEXT),
+                What::Shift if locked => icon("shift-lock", *ACCENT),
+                What::Shift => icon("shift", *TEXT),
+                What::Page if m.keys.is_symbols() => label("abc".into(), 18.0),
+                What::Page => label("123".into(), 18.0),
             };
             let name = match key.what {
                 What::Char(c) => c.to_string(),
@@ -1222,7 +1195,7 @@ impl Ui {
                     })
                     .child(words(
                         c.to_string(),
-                        22.0,
+                        22.0 * scale,
                         500.0,
                         if i == a.now { *BACKGROUND } else { *TEXT },
                     ))

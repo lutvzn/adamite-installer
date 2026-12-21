@@ -319,6 +319,7 @@ pub struct Model {
     pub key_down: Option<usize>,
     pub accents: Option<Accents>,
     pub power_menu: bool,
+    show_power: bool,
     cursors: [Cursor; List::ALL.len()],
     // shortcut: passwords are plain strings here, which GTK's password fields keep out of swap. The live
     // system only swaps to memory. Lock this memory if that changes.
@@ -425,6 +426,14 @@ impl Model {
         model
     }
 
+    /// The desktop top bar provides power controls in the live session.
+    pub fn without_power_menu(mut self) -> Self {
+        self.show_power = false;
+        self.power_menu = false;
+        self.fix_focus();
+        self
+    }
+
     /// Without looking at anything.
     fn still(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (send, jobs) = channel();
@@ -444,6 +453,7 @@ impl Model {
             key_down: None,
             accents: None,
             power_menu: false,
+            show_power: true,
             cursors: Default::default(),
             texts,
             suggested: String::new(),
@@ -709,7 +719,7 @@ impl Model {
             Id::Back => self.is_question() && self.page != Page::Welcome,
             Id::Next => self.is_question() && self.page != Page::Confirm,
             Id::Keyboard => matches!(self.page, Page::User | Page::Network),
-            Id::Power => self.is_question(),
+            Id::Power => self.show_power && self.is_question(),
             Id::RememberWifi => self.active_wifi.is_some() && !self.is_recovery(),
             Id::Offline => self.can_offline && !self.is_recovery(),
             Id::Encrypt => self.has_tpm && !self.is_recovery() && !reuses_home(self.how.as_ref()),
@@ -2871,6 +2881,17 @@ mod tests {
         assert_eq!(m.page, Page::Welcome, "it's covered");
         tap(&mut m, Key::Enter);
         assert!(!m.power_menu);
+    }
+
+    #[test]
+    fn desktop_power_is_not_focusable_in_the_installer() {
+        let mut m = model().without_power_menu();
+        m.go(Page::Network);
+        assert!(!m.rows().iter().flatten().any(|id| *id == Id::Power));
+        m.press(Id::Power);
+        assert!(!m.power_menu);
+        m.go(Page::Done);
+        assert!(m.rows().iter().flatten().any(|id| *id == Id::Restart));
     }
 
     #[test]
