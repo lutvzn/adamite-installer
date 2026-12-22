@@ -17,7 +17,7 @@ dependencies = [
 [[package]]
 name = "adamite-keyboard"
 version = "0.1.0"
-source = "git+https://github.com/lutvzn/adamite-keyboard?tag=v0.1.0#98947d5442003288edc8b492f08343f6b77243d4"
+source = "git+https://github.com/AdamiteLinux/adamite-keyboard?tag=v0.1.0#98947d5442003288edc8b492f08343f6b77243d4"
 dependencies = [
  "glib-unix",
  "gtk4",

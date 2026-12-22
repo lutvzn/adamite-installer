@@ -15,8 +15,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub(crate) const DOWNLOAD: &str = "docker://ghcr.io/lutvzn/adamite:latest";
-const UPDATES: &str = "ghcr.io/lutvzn/adamite:latest";
+pub(crate) const DOWNLOAD: &str = "docker://ghcr.io/adamitelinux/adamite:latest";
+const UPDATES: &str = "ghcr.io/adamitelinux/adamite:latest";
 /// Packs the live system the ISO starts, which is Adamite's image, into PACKED. Comes with the image.
 pub(crate) const PACK: &str = "/usr/libexec/adamite-live-image";
 pub(crate) const PACKED: &str = "oci:/run/adamite-live-image:adamite";
@@ -1444,14 +1444,14 @@ mod tests {
     #[test]
     fn exact_bootc_arguments() {
         for (source, from) in [
-            (DOWNLOAD, "docker://ghcr.io/lutvzn/adamite:latest"),
+            (DOWNLOAD, "docker://ghcr.io/adamitelinux/adamite:latest"),
             (PACKED, "oci:/run/adamite-live-image:adamite"),
         ] {
             assert_eq!(
                 bootc_args("/dev/disk/by-diskseq/4", source).join(" "),
                 format!(
                     "install to-disk --wipe --filesystem btrfs --source-imgref {from} \
-                     --target-imgref ghcr.io/lutvzn/adamite:latest --skip-fetch-check /dev/disk/by-diskseq/4"
+                     --target-imgref ghcr.io/adamitelinux/adamite:latest --skip-fetch-check /dev/disk/by-diskseq/4"
                 )
             );
         }

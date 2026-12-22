@@ -23,7 +23,7 @@ path = "src/gtk_main.rs"
 required-features = ["gtk"]
 
 [dependencies]
-adamite-keyboard = { git = "https://github.com/lutvzn/adamite-keyboard", tag = "v0.1.0", optional = true }
+adamite-keyboard = { git = "https://github.com/AdamiteLinux/adamite-keyboard", tag = "v0.1.0", optional = true }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_6"], optional = true }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"], optional = true }
 serde_json = "1"

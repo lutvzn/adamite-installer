@@ -238,7 +238,7 @@ mod tests {
         let digest = format!("sha256:{}", "a".repeat(64));
         assert_eq!(
             pin_download(&format!("linux amd64 {digest} 20 30\n")),
-            Ok((format!("docker://ghcr.io/lutvzn/adamite@{digest}"), 50))
+            Ok((format!("docker://ghcr.io/adamitelinux/adamite@{digest}"), 50))
         );
         for bad in [
             "".into(),

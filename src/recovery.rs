@@ -298,8 +298,8 @@ fn system(mount: &Path) -> Result<System, String> {
         .filter(|reference| {
             matches!(
                 *reference,
-                "ostree-unverified-registry:ghcr.io/lutvzn/adamite:latest"
-                    | "ostree-unverified-registry:ghcr.io/lutvzn/adamite:experimental"
+                "ostree-unverified-registry:ghcr.io/adamitelinux/adamite:latest"
+                    | "ostree-unverified-registry:ghcr.io/adamitelinux/adamite:experimental"
             )
         })
         .ok_or("This partition doesn't have a supported Adamite installation.")?;

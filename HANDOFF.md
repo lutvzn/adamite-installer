@@ -76,7 +76,7 @@ This section documents the original GTK installer. On 2026-12-14, steps 1 to 4 o
 The installer from `build-iso.sh` installed Adamite in a VM with only touch, only a controller or only a
 keyboard. "What the VM tests covered" has the details. Nothing had run on real hardware then.
 
-adamite-installer is a graphical installer for [Adamite](https://github.com/lutvzn/adamite) that works with
+adamite-installer is a graphical installer for [Adamite](https://github.com/AdamiteLinux/adamite) that works with
 touch or a game controller alone, so handheld owners don't need a keyboard or mouse. It asks a few
 questions, then runs `bootc install`, which does the partitioning and installing. It is written in
 **Rust with GTK 4**.
@@ -102,7 +102,7 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
 ## Decisions
 
 - **Rust with GTK 4 and libadwaita**, through the gtk4-rs bindings, as in
-  [adamite-greeter](https://github.com/lutvzn/adamite-greeter). The ISO already has both libraries
+  [adamite-greeter](https://github.com/AdamiteLinux/adamite-greeter). The ISO already has both libraries
   (checked: GTK 4.24.1), so the program adds little. Build it on Fedora 45, and don't use anything newer
   than the ISO's versions.
 - **`bootc install to-disk` does the installing.** The ISO already has `bootc` (checked). With
@@ -113,7 +113,7 @@ with NVIDIA graphics. Screens range from 7-inch 1080p touchscreens to 27-inch 4K
   Boot on. Adamite's `build-iso.sh` already adds files to it.
 - **GNOME Kiosk is the compositor.** It's on the ISO, where Anaconda uses it (checked). Cage isn't
   (checked).
-- **The touch keyboard and controller code are in [adamite-keyboard](https://github.com/lutvzn/adamite-keyboard),**
+- **The touch keyboard and controller code are in [adamite-keyboard](https://github.com/AdamiteLinux/adamite-keyboard),**
   which adamite-greeter uses too. `Cargo.toml` names the version. To try a change there first, see its README.
 - **The first version erases the whole disk.** `to-disk` can't do anything else (checked).
 - **The first version doesn't encrypt.** See "Encryption".
@@ -291,7 +291,7 @@ installer's system nor in its initramfs). The ROG Ally's controller needs it too
 ```sh
 bootc install to-disk --wipe --filesystem btrfs \
     --source-imgref oci:/run/install/repo/adamite:adamite \
-    --target-imgref ghcr.io/lutvzn/adamite:experimental \
+    --target-imgref ghcr.io/adamitelinux/adamite:experimental \
     --skip-fetch-check /dev/...
 ```
 
@@ -501,7 +501,7 @@ screen reader.
   isn't the installer (checked). It belongs in Adamite, but "no failed services" can't pass until it's fixed.
 - **Secure Boot key:** can a handheld owner enroll it without a USB keyboard? If not, should the guide say to
   turn Secure Boot off?
-- **Updates:** `ghcr.io/lutvzn/adamite:experimental` isn't published, so on the installed system `bootc upgrade`
+- **Updates:** `ghcr.io/adamitelinux/adamite:experimental` isn't published, so on the installed system `bootc upgrade`
   says "manifest unknown" (checked). Publish it before anyone else uses this installer.
 - **Starting from USB** on a handheld means holding a volume button. Who explains that, and where?
 - **Screens built in sideways:** some handhelds have them. Does GNOME Kiosk turn the picture and the touch?
