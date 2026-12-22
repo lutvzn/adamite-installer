@@ -1,0 +1,53 @@
+/// Other systems' encrypted partitions, opened to see what's on them and to make them smaller.
+/// A port of ../src/luks.rs.
+namespace adamite.luks
+
+const OPENED: str = "adamite-other"
+
+/// Opens an encrypted partition, read only unless `write`, and returns where. Close it after.
+pub fn open(partition: str, passphrase: str, write: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    close()
+    let args: Vec<str> = ["open"]
+    if !write { args.push("--readonly") }
+    args.push("--key-file")
+    args.push("-")
+    args.push(partition.clone())
+    args.push(OPENED.clone())
+    // Without a newline: it's the passphrase as it's typed at boot.
+    let out = adamite.run.output_with("cryptsetup", args, passphrase)?
+    if out.ok { return "/dev/mapper/$OPENED" }
+    // cryptsetup's code for a wrong passphrase.
+    if out.code == Option<u8>.Some(2) { fail adamite.run.Problem { why: "That passphrase doesn't unlock it." } }
+    fail adamite.run.Problem { why: "It couldn't be unlocked. (${out.stderr.trim()})" }
+}
+
+pub fn close() needs { std.sys.Process, std.sys.Fs } {
+    if std.sys.Fs.exists("/dev/mapper/$OPENED") ?? false {
+        let _ = try adamite.run.output("cryptsetup", ["close", OPENED])
+    }
+}
+
+/// What's in an encrypted partition: where it's open, its filesystem, and how many bytes the encryption
+/// takes before it.
+pub struct Inside { pub at: str, pub fstype: str, pub header: u64 }
+
+/// Opens one read only. Close it after.
+pub fn look(partition: str, passphrase: str) -> Inside needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let at = open(partition, passphrase, false)?
+    errdefer close()
+    look_open(partition, at)?
+}
+
+pub fn look_open(partition: str, at: str) -> Inside needs { std.sys.Process } fails { adamite.run.Problem } {
+    let header = adamite.editor.less(size(partition)?, size(at)?)
+    let out = adamite.run.output("blkid", ["-s", "TYPE", "-o", "value", at.clone()])?
+    Inside { at: at.clone(), fstype: out.stdout.trim(), header }
+}
+
+priv fn size(device: str) -> u64 needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output("blockdev", ["--getsize64", device.clone()])?
+    std.num.parse_u64(out.stdout.trim()) catch {
+        std.Malformed { .. } => fail adamite.run.Problem { why: "$device has no size." },
+        std.Overflow { .. } => fail adamite.run.Problem { why: "$device has no size." },
+    }
+}

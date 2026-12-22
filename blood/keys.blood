@@ -1,0 +1,121 @@
+/// The touch keyboard's keys. A port of ../src/keys.rs.
+namespace adamite.keys
+
+const SYMBOLS: u64 = 1
+/// Every page without and with shift, in rows of 10, 9 and 9 keys. The last two are beside the space bar.
+const PAGES: [str; 12] = [
+    "qwertyuiop", "asdfghjkl", "zxcvbnm,.",
+    "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM!?",
+    "1234567890", "@#$%&-+()", "*\"':;!?/_",
+    "~`|\\^=<>€£", "[]{},.§°¬", "«»¡¿¢¥±×÷",
+]
+/// Letters that show others when held, and the same with shift.
+const HELD: [str; 18] = [
+    "aáàâãäåæ", "cç", "eéèêë", "iíìîï", "nñ", "oóòôõöøœ", "sß", "uúùûü", "yýÿ",
+    "AÁÀÂÃÄÅÆ", "CÇ", "EÉÈÊË", "IÍÌÎÏ", "NÑ", "OÓÒÔÕÖØŒ", "Sẞ", "UÚÙÛÜ", "YÝŸ",
+]
+/// How many columns there are. A letter takes two, so that a row can start half a key later.
+pub const COLUMNS: i32 = 20
+
+/// The letter itself and what holding it offers, or nothing.
+pub fn held(letter: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for all in HELD {
+        if all.byte(0).to_u32() == letter {
+            for c in all.chars() {
+                let one: u32 = c
+                found.push(one)
+            }
+        }
+    }
+    found
+}
+
+@derive(Copy, Eq, Show)
+pub enum What { Char(u32), Space, Backspace, Enter, Shift, Page }
+
+@derive(Copy, Eq, Show)
+pub struct Key { pub what: What, pub column: i32, pub row: i32, pub width: i32 }
+
+@derive(Copy, Eq, Show)
+pub enum Shift { Off, Once, Locked }
+
+@derive(Copy, Eq, Show)
+pub struct Keyboard {
+    page: u64 = 0
+    pub shift: Shift = .Off
+    /// Where a game controller is. It starts at the g.
+    x: i32 = 9
+    row: i32 = 1
+}
+
+pub fn Keyboard.is_symbols(k: Keyboard) -> bool { k.page == SYMBOLS }
+
+pub fn Keyboard.keys(k: Keyboard) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    let first = k.page * 6 + (if k.shift == .Off { 0 } else { 3 })
+    for row in 0..3u64 {
+        let start: i32 = if row == 2 { 3 } else { row.to_i32() }
+        let i: i32 = 0
+        for c in PAGES[first + row].chars() {
+            let what = What.Char(c)
+            if row == 2 && i == 7 {
+                keys.push(Key { what, column: 3, row: 3, width: 2 })
+            } else if row == 2 && i == 8 {
+                keys.push(Key { what, column: 15, row: 3, width: 2 })
+            } else {
+                keys.push(Key { what, column: start + 2 * i, row: row.to_i32(), width: 2 })
+            }
+            i += 1
+        }
+    }
+    keys.push(Key { what: .Shift, column: 0, row: 2, width: 3 })
+    keys.push(Key { what: .Backspace, column: 17, row: 2, width: 3 })
+    keys.push(Key { what: .Page, column: 0, row: 3, width: 3 })
+    keys.push(Key { what: .Space, column: 5, row: 3, width: 10 })
+    keys.push(Key { what: .Enter, column: 17, row: 3, width: 3 })
+    keys
+}
+
+/// The key under the controller.
+pub fn Keyboard.here(k: Keyboard) -> Option<Key> {
+    for key in k.keys() {
+        if key.row == k.row && k.x >= key.column && k.x < key.column + key.width { return .Some(key) }
+    }
+    .None
+}
+
+/// Moves the controller to the next key. Goes around at the edges.
+pub fn Keyboard.step(mut k: Keyboard, to: adamite.pad.Button) {
+    let .Some(key) = k.here() else { return }
+    if to == .Up { k.row = (k.row + 3) % 4 }
+    if to == .Down { k.row = (k.row + 1) % 4 }
+    // The second row is half a key shorter at both ends.
+    let first: i32 = if k.row == 1 { 1 } else { 0 }
+    let last: i32 = if k.row == 1 { 18 } else { 19 }
+    k.x = match to {
+        .Left => if key.column == first { last } else { key.column - 1 },
+        .Right => if key.column + key.width > last { first } else { key.column + key.width },
+        _ => std.num.clamp(k.x, first, last),
+    }
+}
+
+/// A character was typed, so shift for one character ends.
+pub fn Keyboard.typed(mut k: Keyboard) {
+    if k.shift == .Once { k.shift = .Off }
+}
+
+/// Pressing it twice quickly locks it. The symbols always lock, since shift is their second page.
+pub fn Keyboard.press_shift(mut k: Keyboard, twice: bool) {
+    k.shift = match k.shift {
+        .Off => if k.is_symbols() { .Locked } else { .Once },
+        .Once => if twice { .Locked } else { .Off },
+        .Locked => .Off,
+    }
+}
+
+/// Opens the symbols, or goes back to the letters.
+pub fn Keyboard.press_page(mut k: Keyboard) {
+    k.page = 1 - k.page
+    k.shift = .Off
+}

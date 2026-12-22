@@ -1,0 +1,1740 @@
+/// Everything the window knows and does, without a toolkit: the pages, where the focus is, and what moves
+/// between them. A port of ../src/model.rs.
+///
+/// Unlike there, this never starts a thread or a timer. What takes time is left in `jobs`, work.blood does it,
+/// and `take` gets what it found. So the same presses and findings always give the same pages.
+namespace adamite.model
+
+
+const MIB: u64 = 1048576
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Field { FullName, Name, Password, Repeated, Hostname, Uid, Gid, Wifi, Unlock }
+
+pub fn fields() -> Vec<Field> { [.FullName, .Name, .Password, .Repeated, .Hostname, .Uid, .Gid, .Wifi, .Unlock] }
+
+pub fn Field.index(f: Field) -> u64 {
+    match f {
+        .FullName => 0, .Name => 1, .Password => 2, .Repeated => 3, .Hostname => 4, .Uid => 5, .Gid => 6, .Wifi => 7, .Unlock => 8,
+    }
+}
+
+pub fn Field.label(f: Field) -> str {
+    match f {
+        .FullName => "Full name", .Name => "Username", .Password => "Password", .Repeated => "Password again",
+        .Hostname => "Device name", .Uid => "User ID", .Gid => "Group ID", .Wifi => "Wi-Fi password", .Unlock => "Passphrase",
+    }
+}
+
+pub fn Field.is_secret(f: Field) -> bool { f == .Password || f == .Repeated || f == .Wifi || f == .Unlock }
+
+@derive(Copy, Eq, Show, Hash)
+pub enum List { Wifi, Layout, Variant, Region, City, Disk, Locked, Space, Parts }
+
+priv fn List.index(l: List) -> u64 {
+    match l {
+        .Wifi => 0, .Layout => 1, .Variant => 2, .Region => 3, .City => 4, .Disk => 5, .Locked => 6, .Space => 7, .Parts => 8,
+    }
+}
+
+pub fn List.label(l: List) -> str {
+    match l {
+        .Wifi => "Wi-Fi network", .Layout => "Layout", .Variant => "Variant", .Region => "Region", .City => "City",
+        .Disk => "Disk", .Locked => "Encrypted partitions", .Space => "Where to install", .Parts => "Partitions",
+    }
+}
+
+/// What can be done with a partition or free space.
+@derive(Copy, Eq, Show, Hash)
+pub enum Act { New, Resize, Delete, Root, Esp, Home, Table, Undo }
+
+/// Short rows, so that the page fits a handheld's screen at 2x scale or more.
+pub fn acts() -> Vec<Vec<Act>> { [[.New, .Resize, .Delete], [.Root, .Esp, .Home], [.Table, .Undo]] }
+
+pub fn Act.label(a: Act) -> str {
+    match a {
+        .New => "New partition", .Resize => "Resize", .Delete => "Delete", .Root => "Install Adamite here", .Esp => "Use for EFI",
+        .Home => adamite.words.REUSE_HOME, .Table => "New partition table", .Undo => "Undo all changes",
+    }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Slider { Room, Card }
+
+/// Everything that can have the focus.
+@derive(Copy, Eq, Show, Hash)
+pub enum Id {
+    Nothing, Back, Next, Keyboard
+    Field(Field), List(List), Slider(Slider)
+    Connect, Unlock, ShowPassword, OwnIds, RememberWifi, Offline, Encrypt, Start
+    Act(Act), Kind(u64)
+    CardCancel, CardOk, SaveExport, CancelExport, ConfirmExport, KeySaved, Restart, Again, Change, TurnOff
+    /// The button in the corner, and the two in the question that it asks.
+    Close, StayOpen, CloseNow
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Key { Up, Down, Left, Right, Tab, BackTab, Enter, Space, Escape }
+
+/// What the interface has to do, because only its text fields know where the caret is.
+@derive(Eq, Show)
+pub enum Effect {
+    Type(u32)
+    /// Another letter instead of the one just typed, chosen by holding its key.
+    Swap(u32)
+    Backspace
+    /// The text of this field changed here.
+    Set(Field)
+    /// For a screen reader, now or when it's done talking.
+    Announce(str, bool)
+}
+
+/// What to do after some time.
+@derive(Eq, Show)
+pub enum Later {
+    Look
+    /// The numbers keep an old timer from ending a new press.
+    Held(u64)
+    Again { press: u64, what: Repeat, every: u64 }
+    Accents { press: u64, key: u64, chars: Vec<u32>, start: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Repeat { Move(adamite.pad.Button), KeyStep(adamite.pad.Button), Backspace }
+
+/// Something slow, or outside of the window.
+pub enum Job {
+    /// What can't change while the window is open.
+    Machine
+    /// What can: the battery and the controls, and the disks too on some pages.
+    Around { disks: bool }
+    Networks
+    Disks
+    Room { look: u64, disk: adamite.disk.Disk, unlocked: Map<str, str> }
+    Smallest { seq: u64, slot: u64, partition: str, fstype: str }
+    Join { wifi: adamite.network.Wifi, password: str }
+    Unlock { number: u32, partition: str, passphrase: str }
+    UseLayout(str)
+    /// With a new recovery key, if it's to be encrypted.
+    Install { choices: adamite.install.Choices, encrypts: bool }
+    FindExport { search: u64, disk: adamite.disk.Disk }
+    SaveExport { disk: adamite.disk.Disk, destination: adamite.export.Destination, key: Option<str> }
+    System(str)
+    After { ms: u64, later: Later }
+}
+
+/// What came of a job.
+pub enum Found {
+    Machine { memory: bool, refuses: bool, offline: bool, tpm: bool }
+    Around { disks: Option<Vec<adamite.disk.Disk>>, battery: Option<adamite.machine.Battery>, touch: bool, keyboard: bool, wifi: Option<str> }
+    Networks { online: Option<str>, wifis: Vec<adamite.network.Wifi> }
+    Disks(Vec<adamite.disk.Disk>)
+    Room { look: u64, disk: adamite.disk.Disk, ways: Result<Vec<adamite.beside.Beside>, adamite.run.Problem>, esps: Vec<u32>, recoveries: Vec<adamite.recovery.Recovery> }
+    Smallest { seq: u64, slot: u64, min: Result<u64, adamite.run.Problem> }
+    Joined { name: str, why: str }
+    /// `why` is empty if it worked.
+    Unlocked { number: u32, partition: str, passphrase: str, why: str }
+    RecoveryKey(str)
+    Step(adamite.recovery.Step)
+    Download(adamite.progress.Download)
+    Installed
+    Failed { failure: adamite.install.Failure, log: str }
+    Export { search: u64, disk: adamite.disk.Disk, destination: Result<adamite.export.Destination, adamite.run.Problem> }
+    Saved(str)
+    Pad(adamite.pad.Event)
+    Later(Later)
+}
+
+/// A row of a list.
+@derive(Eq, Show)
+pub struct Line {
+    pub title: str
+    pub about: str = ""
+    /// A partition's color, which the bar has too. 0 is none.
+    pub color: u32 = 0
+    /// A network's signal, from 0 to 3.
+    pub signal: Option<u64> = .None
+    pub secured: bool = false
+    pub connected: bool = false
+}
+
+/// A piece of a bar.
+@derive(Copy, Show)
+pub struct Segment { pub start: f64, pub size: f64, pub color: u32, pub chosen: bool }
+
+@derive(Copy, Eq, Show)
+pub enum NetIcon { Online, Offline, Joining, Warning }
+
+@derive(Copy, Eq)
+priv enum Edit {
+    /// In the free space that starts here.
+    Create(u64)
+    /// The partition at this index.
+    Resize(u64)
+}
+
+/// The size and kind of a new partition, or the new size of one. Sizes are in MiB.
+pub struct Card { edit: Edit, pub title: str, pub kind: u64, min: f64, max: f64, value: f64 }
+
+pub fn Card.is_new(c: Card) -> bool { c.edit is .Create(_) }
+priv fn Card.bytes(c: Card) -> u64 { c.value.to_u64() * MIB }
+pub fn Card.size(c: Card) -> str { adamite.disk.size(c.bytes()) }
+
+/// The letters above a held key of the touch keyboard.
+@derive(Eq, Show)
+pub struct Accents {
+    /// The key, by its place in `Keyboard.keys`.
+    pub key: u64
+    pub chars: Vec<u32>
+    start: u64
+    pub now: u64
+}
+
+@derive(Copy)
+priv struct Cursor {
+    /// Where the focus is in the list. Moving it selects, but it can be on a row nobody chose yet.
+    at: u64
+    chosen: Option<u64>
+}
+
+pub struct Model {
+    pub page: adamite.words.Page
+    pub focus: Id
+    /// Whether to show where the focus is: after a key or a button, not after a finger.
+    pub ring: bool
+    pub has_pad: bool
+    pub has_touch: bool
+    pub has_keyboard: bool
+    pub keys_open: bool
+    pub keys: adamite.keys.Keyboard
+    /// The key that's held down with a finger.
+    pub key_down: Option<u64>
+    pub accents: Option<Accents>
+    cursors: Vec<Cursor>
+    // shortcut: passwords are plain strings here, as in Rust. The live system only swaps to memory. Lock this
+    // memory if that changes.
+    texts: Vec<str>
+    /// The last username that was made from the full name. Anything else was typed, and stays.
+    suggested: str
+    pub show_password: bool
+    pub own_ids: bool
+    pub offline: bool
+    pub encrypt: bool
+    /// What's wrong with the user.
+    pub message: str
+    layouts: Vec<adamite.lists.Group>
+    zones: Vec<adamite.lists.Group>
+    online: Option<str>
+    active_wifi: Option<str>
+    pub remember_wifi: bool
+    joining: str
+    /// Why the last try didn't connect. Shown until it's online.
+    join_failed: str
+    wifis: Vec<adamite.network.Wifi>
+    looked: bool
+    disks: Vec<adamite.disk.Disk>
+    disk: Option<adamite.disk.Disk>
+    hows: Vec<adamite.install.How>
+    how: Option<adamite.install.How>
+    pub space_note: str
+    locked: Vec<u32>
+    unlocking: bool
+    pub unlock_label: str
+    /// Passphrases that unlock encrypted partitions, by the partition's path.
+    unlocked: Map<str, str>
+    /// The way next to Windows with the most room, which the slider makes smaller, in GB.
+    room: Option<adamite.beside.Beside>
+    room_gb: f64
+    /// EFI partitions with a fedora folder, next to which Adamite gets an EFI partition of its own.
+    fedora_esps: Vec<u32>
+    /// The partitions as they will be. Kept while going back and forth, for the same disk.
+    layout: Option<adamite.editor.Layout>
+    pub part_note: str
+    /// The partition being measured, as it was then.
+    measuring: Option<adamite.editor.Slot>
+    room_look: u64
+    pub card: Option<Card>
+    battery: Option<adamite.machine.Battery>
+    enough_memory: bool
+    refuses_adamite: bool
+    can_offline: bool
+    has_tpm: bool
+    /// The last button is held down.
+    pub holding: bool
+    holds: u64
+    repeats: u64
+    /// Enter stays down when a page opens, and must not press something there.
+    enter_down: bool
+    pub doing: str
+    pub download: Option<(f64, str)>
+    pub failure: str
+    pub log: str
+    pub recovery: str
+    pub key_saved: bool
+    pub export_prompt: bool
+    export_search: u64
+    export_destination: Option<(adamite.disk.Disk, adamite.export.Destination)>
+    pub saving: bool
+    pub export_note: str
+    /// Whether it's asking if it should close, what had the focus before that, and whether it should.
+    pub closing: bool
+    before_closing: Id
+    pub closed: bool
+    pub effects: Vec<Effect>
+    pub jobs: Vec<Job>
+}
+
+/// Before it has looked at anything. `start` leaves the first jobs.
+pub fn Model.new(move layouts: Vec<adamite.lists.Group>, move zones: Vec<adamite.lists.Group>) -> Model {
+    let us: u64 = 0
+    for i in 0..layouts.len() { if layouts[i].item.id == "us" { us = i } }
+    let cursors: Vec<Cursor> = []
+    for _ in 0..9u64 { cursors.push(Cursor { at: 0, chosen: .None }) }
+    cursors[1] = Cursor { at: us, chosen: .Some(us) }
+    cursors[2] = Cursor { at: 0, chosen: .Some(0) }
+    Model {
+        page: .Welcome, focus: .Next, ring: false, has_pad: false, has_touch: false, has_keyboard: false, keys_open: false,
+        keys: adamite.keys.Keyboard {}, key_down: .None, accents: .None, cursors,
+        texts: ["", "", "", "", "adamite", "1000", "1000", "", ""], suggested: "", show_password: false, own_ids: false,
+        offline: false, encrypt: true, message: "", layouts, zones, online: .None, active_wifi: .None, remember_wifi: false,
+        joining: "", join_failed: "", wifis: [], looked: false, disks: [], disk: .None, hows: [], how: .None, space_note: "",
+        locked: [], unlocking: false, unlock_label: "", unlocked: Map.new(), room: .None, room_gb: 0.0, fedora_esps: [],
+        layout: .None, part_note: "", measuring: .None, room_look: 0, card: .None, battery: .None, enough_memory: true,
+        refuses_adamite: false, can_offline: false, has_tpm: false, holding: false, holds: 0, repeats: 0, enter_down: false,
+        doing: "", download: .None, failure: "", log: "", recovery: "", key_saved: false, export_prompt: false,
+        export_search: 0, export_destination: .None, saving: false, export_note: "", closing: false, before_closing: .Next, closed: false, effects: [], jobs: [],
+    }
+}
+
+pub fn Model.start(mut m: Model) { m.jobs.push(.Machine) }
+
+priv fn Model.after(mut m: Model, ms: u64, move later: Later) { m.jobs.push(.After { ms, later }) }
+priv fn Model.announce(mut m: Model, words: str, now: bool) { m.effects.push(.Announce(words.clone(), now)) }
+
+// What was found.
+
+/// Takes in what a job found. Says whether anything changed.
+pub fn Model.take(mut m: Model, move found: Found) -> bool {
+    let changed = m.take_in(move found)
+    if changed { m.fix_focus() }
+    changed
+}
+
+priv fn Model.take_in(mut m: Model, move found: Found) -> bool {
+    match move found {
+        .Machine { memory, refuses, offline, tpm } => {
+            m.enough_memory = memory
+            m.refuses_adamite = refuses
+            m.can_offline = offline
+            m.has_tpm = tpm
+            m.look_around()
+        }
+        .Around { disks, battery, touch, keyboard, wifi } => {
+            let changed = m.battery != battery || m.has_touch != touch || m.has_keyboard != keyboard
+            if disks is .Some(d) { if m.set_disks(d) { changed = true } }
+            m.battery = battery
+            m.has_touch = touch
+            m.has_keyboard = keyboard
+            if m.set_active_wifi(wifi) { changed = true }
+            m.after(2000, .Look)
+            return changed
+        }
+        .Networks { online, wifis } => return m.set_wifis(online, wifis)
+        .Disks(disks) => return m.set_disks(disks)
+        .Room { look, disk, ways, esps, recoveries } => {
+            if look != m.room_look { return false }
+            m.show_room(disk, ways, esps, recoveries)
+        }
+        .Smallest { seq, slot, min } => m.measured(seq, slot, min)
+        .Joined { name, why } => {
+            m.joining = ""
+            if why.is_empty() {
+                m.set(.Wifi, "")
+                m.jobs.push(.Networks)
+                if m.page == .Network { m.focus = .Next }
+            } else {
+                m.join_failed = "Couldn't connect to $name. $why"
+                m.announce("Couldn't connect to $name. $why", true)
+            }
+        }
+        .Unlocked { number, partition, passphrase, why } => {
+            m.unlocking = false
+            if why.is_empty() {
+                m.unlocked.insert(partition.clone(), passphrase.clone())
+                m.set(.Unlock, "")
+                m.look_for_room()
+            } else {
+                m.unlock_label = "Partition $number: $why"
+                m.announce("Partition $number: $why", true)
+            }
+        }
+        .RecoveryKey(key) => m.recovery = key.clone()
+        .Step(step) => {
+            let words = if m.how is .Some(how) { adamite.words.step_words(how, step) } else { "" }
+            m.announce(words, false)
+            m.doing = words
+            m.download = .None
+        }
+        .Download(d) => {
+            let now = adamite.words.download_words(d)
+            if now == m.download { return false }
+            m.download = now
+        }
+        .Installed => m.go(.Done)
+        .Failed { failure, log } => m.show_failure(failure, log)
+        .Export { search, disk, destination } => {
+            if search != m.export_search || !m.export_prompt { return false }
+            match destination {
+                .Ok(d) => {
+                    m.export_note = "Save to ${d.description()}?"
+                    m.export_destination = .Some((disk.clone(), d.clone()))
+                }
+                .Err(e) => m.export_note = e.why.clone()
+            }
+            m.announce(m.export_note.clone(), false)
+        }
+        .Saved(note) => {
+            m.saving = false
+            m.export_note = note.clone()
+            m.announce(note, true)
+            m.focus = .SaveExport
+        }
+        .Pad(event) => m.pad(event)
+        .Later(later) => match later {
+            .Look => {
+                m.look_around()
+                return false
+            }
+            .Held(n) => {
+                if !m.holding || m.holds != n || m.focus != .Start { return false }
+                m.holding = false
+                m.install()
+            }
+            .Again { press, what, every } => {
+                if press != m.repeats { return false }
+                match what {
+                    .Move(to) => m.step(to)
+                    .KeyStep(to) => m.keys.step(to)
+                    .Backspace => m.press_key(.Backspace, false)
+                }
+                m.repeat(every, every, what)
+            }
+            .Accents { press, key, chars, start } => {
+                if press != m.repeats || m.key_down != Option<u64>.Some(key) { return false }
+                m.accents = .Some(Accents { key, chars: chars.clone(), start, now: start })
+            }
+        }
+    }
+    true
+}
+
+/// Looks at what can change while the window is open: disks, the battery and the controls.
+priv fn Model.look_around(mut m: Model) {
+    // Also before its page, so the list is there when that opens.
+    if m.page == .Welcome || m.page == .Network { m.jobs.push(.Networks) }
+    m.jobs.push(.Around { disks: m.page == .Welcome || m.page == .Disk })
+}
+
+pub fn Model.set_active_wifi(mut m: Model, wifi: Option<str>) -> bool {
+    if m.active_wifi == wifi { return false }
+    m.active_wifi = wifi.clone()
+    m.remember_wifi = false
+    true
+}
+
+/// The list only changes when the networks do, not their signal.
+priv fn Model.set_wifis(mut m: Model, online: Option<str>, wifis: Vec<adamite.network.Wifi>) -> bool {
+    if online.is_some() { m.join_failed = "" }
+    let connection = m.online != online
+    m.online = online.clone()
+    let same = m.wifis.len() == wifis.len()
+    if same { for i in 0..wifis.len() { if m.wifis[i].name != wifis[i].name || m.wifis[i].secured != wifis[i].secured { same = false } } }
+    // Nor while a password is typed for one of them.
+    if same || m.page == .Network && m.joinable().is_some() && !connection { return connection }
+    let row: Option<u64> = .None
+    if m.chosen(.Wifi) is .Some(old) {
+        for i in 0..wifis.len() { if old < m.wifis.len() { if wifis[i].name == m.wifis[old].name { row = .Some(i) } } }
+    }
+    m.wifis = wifis.clone()
+    m.put(.Wifi, row ?? 0, row)
+    true
+}
+
+priv fn Model.set_disks(mut m: Model, disks: Vec<adamite.disk.Disk>) -> bool {
+    let first = !m.looked
+    m.looked = true
+    if m.disks == disks { return first }
+    let row: Option<u64> = .None
+    for i in 0..disks.len() { if m.disk is .Some(d) { if disks[i] == d { row = .Some(i) } } }
+    m.disks = disks.clone()
+    if row.is_none() { m.disk = .None }
+    m.put(.Disk, row ?? 0, row)
+    if first && m.page == .Welcome { m.focus = .Next }
+    true
+}
+
+// What there is to see.
+
+pub fn Model.text(m: Model, field: Field) -> str { m.texts[field.index()].clone() }
+pub fn Model.recovers(m: Model) -> bool { adamite.words.recovers(m.how) }
+
+/// Such as "2 of 7", or nothing.
+pub fn Model.progress(m: Model) -> str {
+    // Partitioning by hand is part of choosing where to install.
+    let counted = if m.page == .Partitions || m.page == .Size { adamite.words.Page.Space } else { m.page }
+    let n: u64 = 0
+    let steps: u64 = 0
+    for page in adamite.words.questions() {
+        if m.recovers() && page == .User { continue }
+        if page == counted { n = steps }
+        steps += 1
+    }
+    if n == 0 { "" } else { "$n of ${steps - 1}" }
+}
+
+priv fn Model.is_question(m: Model) -> bool { m.page.step(0).is_some() || m.page == .Partitions || m.page == .Size }
+
+/// Whether it's there.
+pub fn Model.shows(m: Model, id: Id) -> bool {
+    let key = m.page == .Done && !m.recovery.is_empty()
+    match id {
+        .Back => m.is_question() && m.page != .Welcome,
+        .Next => m.is_question() && m.page != .Confirm,
+        .Keyboard => m.page == .User || m.page == .Network,
+        .RememberWifi => m.active_wifi.is_some() && !m.recovers(),
+        .Offline => m.can_offline && !m.recovers(),
+        .Encrypt => m.has_tpm && !m.recovers() && !adamite.words.reuses_home(m.how),
+        .SaveExport => m.disk.is_some() && (m.page == .Failed || key),
+        .KeySaved => key,
+        .Close => m.page != .Installing,
+        _ => true,
+    }
+}
+
+/// Whether it can be used now.
+pub fn Model.can(m: Model, id: Id) -> bool {
+    if m.saving { return false }
+    if m.export_prompt { return id == .CancelExport || id == .ConfirmExport && m.export_destination.is_some() }
+    match id {
+        .Next => match m.page {
+            .Welcome => m.looked && m.enough_memory && !m.disks.is_empty(),
+            .Keyboard => m.variant().is_some(),
+            .TimeZone => m.zone().is_some(),
+            .Disk => m.disk.is_some(),
+            .Space => m.how.is_some(),
+            .Partitions => if m.layout is .Some(l) { m.card.is_none() && l.check().is_none() } else { false }
+            _ => true,
+        }
+        .Connect => m.joining.is_empty(),
+        .Unlock => !m.unlocking,
+        // The recovery key would be gone.
+        .Restart => m.recovery.is_empty() || m.key_saved,
+        .CloseNow => m.recovery.is_empty() || m.key_saved,
+        .Act(act) => m.can_act(act),
+        _ => true,
+    }
+}
+
+priv fn Model.can_act(m: Model, act: Act) -> bool {
+    let .Some(l) = m.layout else { return false }
+    if act == .Table { return !(l.new_table && l.slots.is_empty()) }
+    if act == .Undo { return if m.disk is .Some(d) { l != adamite.editor.Layout.new(d) } else { false } }
+    let .Some(piece) = m.chosen_piece() else { return false }
+    let i: u64 = match piece { .Free { .. } => return act == .New, .Slot(i) => i }
+    let s = l.slots[i]
+    match act {
+        .Resize => !l.is_home(s) && m.measuring.is_none(),
+        .Delete => !l.is_home(s),
+        .Root => !l.is_root(s) && !l.is_home(s),
+        .Esp => l.can_be_esp(s) && !l.is_esp(s) && !l.is_root(s),
+        .Home => l.is_home(s) || l.can_be_home(s),
+        _ => false,
+    }
+}
+
+/// What can have the focus now, from top to bottom and left to right.
+pub fn Model.rows(m: Model) -> Vec<Vec<Id>> {
+    if m.closing { return if m.can(.CloseNow) { [[.StayOpen, .CloseNow]] } else { [[.StayOpen]] } }
+    let rows: Vec<Vec<Id>> = [[.Close], [.Back, .Keyboard, .Next]]
+    match m.page {
+        .Network => {
+            rows.push([.List(.Wifi)])
+            if m.joinable() is .Some(wifi) { rows.push(if wifi.secured { [.Field(.Wifi), .Connect] } else { [.Connect] }) }
+        }
+        .Keyboard => rows.push([.List(.Layout), .List(.Variant)])
+        .TimeZone => rows.push([.List(.Region), .List(.City)])
+        .Disk => rows.push([.List(.Disk)])
+        .Space => {
+            rows.push([.List(.Locked)])
+            if m.chosen(.Locked).is_some() { rows.push([.Field(.Unlock), .Unlock]) }
+            rows.push([.List(.Space)])
+        }
+        .Partitions => {
+            rows.push([.List(.Parts)])
+            if m.card is .Some(card) {
+                if card.is_new() { rows.push([.Kind(0), .Kind(1), .Kind(2), .Kind(3), .Kind(4), .Kind(5)]) }
+                rows.push([.Slider(.Card)])
+                rows.push([.CardCancel, .CardOk])
+            } else {
+                for row in acts() {
+                    let ids: Vec<Id> = []
+                    for act in row { ids.push(.Act(act)) }
+                    rows.push(ids)
+                }
+            }
+        }
+        .Size => rows.push([.Slider(.Room)])
+        .User => {
+            rows.push([.Field(.FullName), .Field(.Name)])
+            rows.push([.Field(.Password), .Field(.Repeated)])
+            rows.push([.Field(.Hostname), .ShowPassword])
+            rows.push([.OwnIds])
+            if m.own_ids { rows.push([.Field(.Uid), .Field(.Gid)]) }
+        }
+        .Confirm => {
+            rows.push([.Offline])
+            rows.push([.RememberWifi])
+            rows.push([.Encrypt])
+            rows.push([.Start])
+        }
+        .Done => {
+            rows.push(if m.export_prompt { [.CancelExport, .ConfirmExport] } else { [.SaveExport] })
+            rows.push([.KeySaved])
+            rows.push([.Restart])
+        }
+        .Failed => {
+            rows.push(if m.export_prompt { [.CancelExport, .ConfirmExport] } else { [.SaveExport] })
+            rows.push([.Again, .Change, .TurnOff])
+        }
+        _ => {}
+    }
+    let usable: Vec<Vec<Id>> = []
+    for row in rows {
+        let ids: Vec<Id> = []
+        for id in row {
+            let empty = if id is .List(list) { m.len(list) == 0 } else { false }
+            if m.shows(id) && m.can(id) && !empty { ids.push(id) }
+        }
+        if !ids.is_empty() { usable.push(ids) }
+    }
+    usable
+}
+
+pub fn Model.all(m: Model) -> Vec<Id> {
+    let all: Vec<Id> = []
+    for row in m.rows() { for id in row { all.push(id) } }
+    all
+}
+
+pub fn Model.len(m: Model, list: List) -> u64 {
+    match list {
+        .Wifi => m.wifis.len(), .Layout => m.layouts.len(), .Variant => m.items(.Layout).len(), .Region => m.zones.len(),
+        .City => m.items(.Region).len(), .Disk => m.disks.len(), .Locked => m.locked.len(), .Space => m.hows.len(),
+        .Parts => m.pieces().len(),
+    }
+}
+
+/// One row of a list. Long ones only make those that show.
+pub fn Model.line(m: Model, list: List, i: u64) -> Line {
+    match list {
+        .Wifi => {
+            let w = m.wifis[i].clone()
+            let connected = m.online == Option<str>.Some(w.name.clone())
+            Line { about: adamite.words.wifi_words(w, connected), signal: .Some(adamite.words.bars(w)), secured: w.secured, connected, title: w.name.clone() }
+        }
+        .Layout => Line { title: m.layouts[i].item.name.clone() }
+        .Region => Line { title: m.zones[i].item.name.clone() }
+        .Variant => Line { title: m.items(.Layout)[i].name.clone() }
+        .City => Line { title: m.items(.Region)[i].name.clone() }
+        .Disk => Line { title: adamite.words.describe(m.disks[i]), about: adamite.words.contents(m.disks[i]) }
+        .Locked => {
+            let n = m.locked[i]
+            let bytes: u64 = 0
+            if m.disk is .Some(d) { for p in d.parts { if p.number == n { bytes = p.size } } }
+            Line {
+                title: "Encrypted partition $n, ${adamite.disk.size(bytes)}",
+                about: "Unlock it with its passphrase to install Adamite next to the system on it.",
+            }
+        }
+        .Space => {
+            let .Some(disk) = m.disk else { return Line { title: "" } }
+            let words = adamite.words.how_words(disk, m.hows[i], m.spent(m.hows[i]))
+            Line { title: words.0.clone(), about: words.1.clone() }
+        }
+        .Parts => {
+            let .Some(layout) = m.layout else { return Line { title: "" } }
+            let piece = m.pieces()[i]
+            let words = adamite.words.part_words(layout, piece)
+            Line { title: words.0.clone(), about: words.1.clone(), color: adamite.words.color(layout, piece) }
+        }
+    }
+}
+
+pub fn Model.chosen(m: Model, list: List) -> Option<u64> { m.cursors[list.index()].chosen }
+/// The row with the focus, when the list has it.
+pub fn Model.at(m: Model, list: List) -> u64 { m.cursors[list.index()].at }
+priv fn Model.put(mut m: Model, list: List, at: u64, chosen: Option<u64>) { m.cursors[list.index()] = Cursor { at, chosen } }
+
+/// What's in the chosen layout or region.
+priv fn Model.items(m: Model, list: List) -> Vec<adamite.lists.Item> {
+    let .Some(i) = m.chosen(list) else { return [] }
+    if list == .Layout {
+        if i < m.layouts.len() { m.layouts[i].items.clone() } else { [] }
+    } else {
+        if i < m.zones.len() { m.zones[i].items.clone() } else { [] }
+    }
+}
+
+priv fn Model.variant(m: Model) -> Option<adamite.lists.Item> {
+    let all = m.items(.Layout)
+    let i = m.chosen(.Variant) ?? all.len()
+    if i < all.len() { .Some(all[i].clone()) } else { .None }
+}
+
+priv fn Model.zone(m: Model) -> Option<adamite.lists.Item> {
+    let all = m.items(.Region)
+    let i = m.chosen(.City) ?? all.len()
+    if i < all.len() { .Some(all[i].clone()) } else { .None }
+}
+
+/// What would stop the installation, before asking any questions.
+pub fn Model.problems(m: Model) -> Vec<str> {
+    let problems: Vec<str> = []
+    if !m.enough_memory { problems.push("This device doesn't have enough memory. Adamite needs at least 4 GB.") }
+    if m.has_no_disks() { problems.push("There's no disk that Adamite can use. It needs one with at least 32 GB.") }
+    if m.refuses_adamite { problems.push(adamite.words.SECURE_BOOT.clone()) }
+    problems
+}
+
+pub fn Model.has_no_disks(m: Model) -> bool { m.looked && m.disks.is_empty() }
+
+/// Whether it's online, what it's connected to, and what went wrong connecting.
+pub fn Model.network(m: Model) -> (NetIcon, str, str) {
+    if !m.joining.is_empty() { return (.Joining, "Connecting to ${m.joining}…", "") }
+    if m.online is .Some(name) {
+        let words = if name.is_empty() { "Connected to the internet" } else { "Connected to $name" }
+        return (.Online, words, "The newest Adamite will be downloaded while installing.")
+    }
+    if !m.join_failed.is_empty() { return (.Warning, "Not connected", m.join_failed.clone()) }
+    (.Offline, "Not connected", "Choose a network below, or connect a cable. You can also go on without.")
+}
+
+/// The chosen network, if it isn't connected yet.
+pub fn Model.joinable(m: Model) -> Option<adamite.network.Wifi> {
+    let i = m.chosen(.Wifi) ?? m.wifis.len()
+    if i >= m.wifis.len() { return .None }
+    if m.online == Option<str>.Some(m.wifis[i].name.clone()) { .None } else { .Some(m.wifis[i].clone()) }
+}
+
+pub fn Model.join_label(m: Model) -> str {
+    let .Some(wifi) = m.joinable() else { return "" }
+    if wifi.secured { "Password for ${wifi.name}" } else { "${wifi.name} is open and needs no password" }
+}
+
+pub fn Model.encrypts(m: Model) -> bool { m.shows(.Encrypt) && m.encrypt }
+
+/// What Adamite's boot partitions take of its room, so that the sizes shown are its own partition's.
+priv fn Model.spent(m: Model, how: adamite.install.How) -> u64 {
+    let .Beside(way) = how else { return 0 }
+    let own = if m.fedora_esps.contains(way.esp) { adamite.parts.OWN_ESP } else { 0 }
+    own + if m.encrypts() { adamite.parts.BOOT_SIZE } else { 0 }
+}
+
+/// What was chosen, for the last page.
+pub fn Model.summary(m: Model) -> Vec<(str, str)> {
+    let disk = if m.disk is .Some(d) { adamite.words.describe(d) } else { "" }
+    let how = if m.how is .Some(h) { adamite.words.chosen_words(m.disk, h, m.spent(h)) } else { "" }
+    let summary: Vec<(str, str)> = [("Disk", disk), ("How", how)]
+    if m.recovers() { return summary }
+    let keyboard = ""
+    if m.variant() is .Some(v) {
+        keyboard = v.name.clone()
+        if v.id.is_empty() { keyboard = m.layouts[m.chosen(.Layout) ?? 0].item.name.clone() }
+    }
+    let user = m.user()
+    summary.push(("User", if user.full_name.is_empty() { user.name.clone() } else { "${user.full_name} (${user.name})" }))
+    if m.own_ids || adamite.words.reuses_home(m.how) { summary.push(("User and group ID", "${user.uid} and ${user.gid}")) }
+    summary.push(("Device name", m.text(.Hostname)))
+    summary.push(("Keyboard", keyboard))
+    summary.push(("Time zone", if m.zone() is .Some(z) { z.name.clone() } else { "" }))
+    summary.push(("Adamite", if m.offline { "Copied from this USB stick (experimental)" } else { "Downloaded while installing. Needs the internet." }))
+    summary.push(("Encryption", adamite.words.encryption_words(m.how, m.encrypts())))
+    summary
+}
+
+pub fn Model.warnings(m: Model) -> Vec<str> {
+    let warnings: Vec<str> = [adamite.words.last_words(m.how, m.disk).0.clone()]
+    if m.refuses_adamite { warnings.push(adamite.words.SECURE_BOOT.clone()) }
+    let low = if m.battery is .Some(b) { b.is_low() } else { false }
+    if low { warnings.push("The battery is low. Connect the charger first.") }
+    warnings
+}
+
+/// What the last button says.
+pub fn Model.start_label(m: Model) -> str { adamite.words.last_words(m.how, m.disk).1.clone() }
+
+// The room next to another system.
+
+/// The size of what the bar shows in GB: the partition that gets smaller and the room after it, or the free space.
+priv fn Model.room_span(m: Model) -> f64 {
+    let .Some(max) = m.room else { return 1.0 }
+    let from = max.start
+    if max.shrink is .Some(s) { if m.disk is .Some(d) { for p in d.parts { if p.number == s.number { from = p.start } } } }
+    (max.start + max.size - from).to_f64() / 1000000000.0
+}
+
+priv fn Model.shrinks(m: Model) -> bool { if m.room is .Some(max) { max.shrink.is_some() } else { false } }
+
+/// Adamite gets no less than it needs, and the other system keeps what it uses.
+priv fn Model.set_room(mut m: Model, gb: f64) {
+    let .Some(max) = m.room else { return }
+    let least = adamite.disk.MIN_SIZE.to_f64() / 1000000000.0
+    let most = max.size.to_f64() / 1000000000.0
+    m.room_gb = if gb > most { most } else { gb }
+    if m.room_gb < least { m.room_gb = least }
+}
+
+/// The way next to Windows, with as much room as the slider says.
+pub fn Model.sized(m: Model) -> Option<adamite.beside.Beside> {
+    let .Some(max) = m.room else { return .None }
+    let .Some(disk) = m.disk else { return .None }
+    .Some(adamite.beside.sized(disk, max, (m.room_gb * 1000000000.0).to_u64()))
+}
+
+/// What's on the left of the bar, and on the right.
+pub fn Model.room_labels(m: Model) -> (str, str) {
+    let .Some(way) = m.sized() else { return ("", "") }
+    let .Some(max) = m.room else { return ("", "") }
+    let gets = "Adamite gets ${adamite.disk.size(way.size - m.spent(.Beside(way.clone())))}"
+    let .Some(s) = max.shrink else { return (gets, "${adamite.disk.size(max.size - way.size)} stays free") }
+    let keeps: u64 = 0
+    if way.shrink is .Some(now) { keeps = now.size } else if m.disk is .Some(d) { for p in d.parts { if p.number == s.number { keeps = p.size } } }
+    let name = if way.next_to is .Some(n) { n.clone() } else { "Windows" }
+    ("$name keeps ${adamite.disk.size(keeps)}", gets)
+}
+
+/// Where a slider's handle is, from 0 on the left to 1.
+pub fn Model.handle(m: Model, slider: Slider) -> f64 {
+    if slider == .Card {
+        let .Some(c) = m.card else { return 0.0 }
+        return if c.max > c.min { (c.value - c.min) / (c.max - c.min) } else { 0.0 }
+    }
+    // Windows is on the left of the bar, so Adamite gets more toward the left.
+    let part = m.room_gb / m.room_span()
+    if m.shrinks() { 1.0 - part } else { part }
+}
+
+/// Whether Adamite is on the right of the bar, and so on the right of the slider's handle too.
+pub fn Model.fills_right(m: Model, slider: Slider) -> bool { slider == .Room && m.shrinks() }
+
+/// Windows and Adamite, or Adamite and free space, from 0 to 1, in the colors of the partition editor.
+pub fn Model.room_bar(m: Model) -> Vec<Segment> {
+    let at = m.handle(.Room)
+    let first: u32 = if m.shrinks() { 0x5485dbff } else { 0x40e0d1ff }
+    let second: u32 = if m.shrinks() { 0x40e0d1ff } else { 0xffffff14 }
+    [Segment { start: 0.0, size: at, color: first, chosen: false }, Segment { start: at, size: 1.0 - at, color: second, chosen: false }]
+}
+
+// Partitioning by hand.
+
+pub fn Model.pieces(m: Model) -> Vec<adamite.editor.Item> { if m.layout is .Some(l) { l.items() } else { [] } }
+
+priv fn Model.chosen_piece(m: Model) -> Option<adamite.editor.Item> {
+    let all = m.pieces()
+    let i = m.chosen(.Parts) ?? all.len()
+    if i < all.len() { .Some(all[i]) } else { .None }
+}
+
+pub fn Model.selected_home(m: Model) -> bool {
+    let .Some(l) = m.layout else { return false }
+    let .Some(piece) = m.chosen_piece() else { return false }
+    if piece is .Slot(i) { l.is_home(l.slots[i]) } else { false }
+}
+
+/// The disk from left to right, in a bar this wide and in the colors of the list.
+pub fn Model.parts_bar(m: Model, width: f64) -> Vec<Segment> {
+    let bar: Vec<Segment> = []
+    let .Some(l) = m.layout else { return bar }
+    let .Some(disk) = m.disk else { return bar }
+    let whole = disk.size.to_f64()
+    let after = 0.0
+    let pieces = m.pieces()
+    for i in 0..pieces.len() {
+        let place: (u64, u64) = match pieces[i] {
+            .Free { start, size } => (start, size),
+            .Slot(n) => (l.slots[n].start, l.slots[n].size),
+        }
+        // A thin partition pushes the next one along, instead of being covered by it.
+        let start = (place.0.to_f64() / whole * width).floor()
+        if start < after { start = after }
+        // Or an EFI partition of 100 MB would be too thin to see.
+        let size = place.1.to_f64() / whole * width
+        if size < 8.0 { size = 8.0 }
+        after = start + size
+        bar.push(Segment { start, size, color: adamite.words.color(l, pieces[i]), chosen: m.chosen(.Parts) == Option<u64>.Some(i) })
+    }
+    bar
+}
+
+priv fn Model.refresh_parts(mut m: Model) {
+    let .Some(l) = m.layout else { return }
+    m.part_note = adamite.words.partition_note(l)
+    let last = adamite.editor.less(m.len(.Parts), 1)
+    let at = std.num.min(m.chosen(.Parts) ?? 0, last)
+    m.put(.Parts, at, .Some(at))
+}
+
+priv fn Model.act(mut m: Model, act: Act) {
+    if act == .New { return m.start_create() }
+    if act == .Resize { return m.start_resize() }
+    let .Some(old) = m.layout else { return }
+    let l = old.clone()
+    if act == .Undo {
+        if m.disk is .Some(d) { l = adamite.editor.Layout.new(d) }
+    } else if act == .Table {
+        l.erase_table()
+    } else {
+        let .Some(piece) = m.chosen_piece() else { return }
+        let .Slot(i) = piece else { return }
+        let start = l.slots[i].start
+        match act {
+            .Delete => l.delete(i)
+            .Root => l.set_root(start)
+            .Esp => l.set_esp(start)
+            .Home => {
+                let on = l.is_home(l.slots[i])
+                l.set_home(if on { .None } else { .Some(start) })
+            }
+            _ => {}
+        }
+    }
+    m.layout = .Some(l)
+    m.refresh_parts()
+}
+
+priv fn Model.start_create(mut m: Model) {
+    let .Some(l) = m.layout else { return }
+    let .Some(piece) = m.chosen_piece() else { return }
+    let .Free { start, size } = piece else { return }
+    // Adamite's first, then an EFI partition, then whatever's wanted.
+    let kind: u64 = if l.root.is_none() && size >= adamite.disk.MIN_SIZE { 0 } else if l.esp.is_none() { 1 } else { 3 }
+    m.open_card(.Create(start), "New partition", adamite.editor.MIN_PART, size, size)
+    m.pick_kind(kind)
+}
+
+priv fn Model.start_resize(mut m: Model) {
+    let .Some(l) = m.layout else { return }
+    let .Some(disk) = m.disk else { return }
+    let .Some(piece) = m.chosen_piece() else { return }
+    let .Slot(i) = piece else { return }
+    let slot = l.slots[i]
+    if slot.format.is_none() {
+        if l.part(slot) is .Some(part) {
+            m.measuring = .Some(slot)
+            m.part_note = "Looking at how small it can get…"
+            m.jobs.push(.Smallest { seq: disk.seq, slot: i, partition: disk.partition(part.number), fstype: part.fstype.clone() })
+            return
+        }
+    }
+    // What's erased anyway can be any size.
+    m.open_card(.Resize(i), resize_title(slot), adamite.editor.MIN_PART, l.max_size(i), slot.size)
+}
+
+priv fn resize_title(slot: adamite.editor.Slot) -> str {
+    if slot.number is .Some(n) { "Resize partition $n" } else { "Resize the new partition" }
+}
+
+priv fn Model.measured(mut m: Model, seq: u64, i: u64, min: Result<u64, adamite.run.Problem>) {
+    let .Some(slot) = m.measuring else { return }
+    m.measuring = .None
+    let .Some(l) = m.layout else { return }
+    let .Some(disk) = m.disk else { return }
+    // Something else was done meanwhile.
+    if m.page != .Partitions || m.card.is_some() || disk.seq != seq || i >= l.slots.len() { return }
+    if l.slots[i] != slot || l.is_home(slot) { return }
+    match min {
+        .Ok(n) => {
+            m.part_note = "It can get as small as ${adamite.disk.size(n)}."
+            m.open_card(.Resize(i), resize_title(slot), std.num.min(n, slot.size), l.max_size(i), slot.size)
+        }
+        .Err(e) => m.part_note = "Partition ${slot.number ?? 0} can't be resized. ${e.why}"
+    }
+}
+
+priv fn Model.open_card(mut m: Model, edit: Edit, title: str, min: u64, max: u64, now: u64) {
+    m.card = .Some(Card {
+        edit, title: title.clone(), kind: 0, min: (min / MIB).to_f64(), max: (max / MIB).to_f64(), value: (now / MIB).to_f64(),
+    })
+    m.focus = .Slider(.Card)
+}
+
+/// EFI partitions are small, Adamite's gets all the room there is.
+priv fn Model.pick_kind(mut m: Model, kind: u64) {
+    let .Some(old) = m.card else { return }
+    let card = old.clone()
+    card.kind = kind
+    if kind == 0 { card.value = card.max }
+    if kind == 1 { card.value = if card.max < 1024.0 { card.max } else { 1024.0 } }
+    m.card = .Some(card)
+}
+
+priv fn Model.close_card(mut m: Model) {
+    m.card = .None
+    m.focus = .List(.Parts)
+}
+
+priv fn Model.finish_card(mut m: Model) {
+    if m.card is .Some(card) {
+        if m.layout is .Some(old) {
+            let l = old.clone()
+            match card.edit {
+                .Create(start) => {
+                    let kind = adamite.words.kinds()[card.kind].clone()
+                    l.create(start, card.bytes(), kind.1, kind.2)
+                }
+                .Resize(i) => l.resize(i, card.bytes())
+            }
+            m.layout = .Some(l)
+        }
+    }
+    m.close_card()
+    m.refresh_parts()
+}
+
+// What was pressed.
+
+/// Something went away that had the focus.
+pub fn Model.fix_focus(mut m: Model) {
+    if m.holding && m.focus != .Start { m.hold(false) }
+    let all = m.all()
+    if all.contains(m.focus) { return }
+    let was_editing = match m.focus { .Act(_) => true, .Kind(_) => true, .Slider(_) => true, _ => false }
+    m.focus = if was_editing && all.contains(.List(.Parts)) {
+        .List(.Parts)
+    } else if all.contains(.Next) {
+        .Next
+    } else if all.is_empty() {
+        .Nothing
+    } else {
+        // The button in the corner only if there's nothing else.
+        if all[0] == .Close && all.len() > 1 { all[1] } else { all[0] }
+    }
+}
+
+/// A finger or the mouse on anything but a row or a text field.
+pub fn Model.press(mut m: Model, id: Id) {
+    m.ring = false
+    if !m.all().contains(id) { return }
+    // Those in the bar leave the focus in the text field.
+    if !(id == .Back || id == .Next || id == .Keyboard || id == .Close) { m.focus = id }
+    // The last button has to be held.
+    if id != .Start { m.activate(id) }
+    m.fix_focus()
+}
+
+/// A finger or the mouse on a row.
+pub fn Model.press_row(mut m: Model, list: List, row: u64) {
+    m.ring = false
+    if row >= m.len(list) { return }
+    m.focus = .List(list)
+    m.choose(list, row)
+    m.activate_list(list)
+    m.fix_focus()
+}
+
+/// A finger or the mouse in a text field.
+pub fn Model.press_field(mut m: Model, field: Field, touch: bool) {
+    m.ring = false
+    m.focus = .Field(field)
+    if touch { m.show_keys(true) }
+    m.fix_focus()
+}
+
+priv fn Model.activate_focus(mut m: Model) {
+    let id = m.focus
+    m.activate(id)
+}
+
+priv fn Model.activate(mut m: Model, id: Id) {
+    match id {
+        .Back => m.go_back()
+        .Next => m.go_on()
+        .Keyboard => m.show_keys(!m.keys_open)
+        .Field(field) => m.submit(field)
+        .List(list) => {
+            m.choose(list, m.at(list))
+            m.activate_list(list)
+        }
+        .Connect => m.join()
+        .Unlock => m.unlock()
+        .ShowPassword => m.show_password = !m.show_password
+        .OwnIds => m.own_ids = !m.own_ids
+        .RememberWifi => m.remember_wifi = !m.remember_wifi
+        .Offline => m.offline = !m.offline
+        .Encrypt => m.encrypt = !m.encrypt
+        .Act(act) => m.act(act)
+        .Kind(kind) => m.pick_kind(kind)
+        .CardCancel => m.close_card()
+        .CardOk => m.finish_card()
+        .SaveExport => m.find_export()
+        .CancelExport => m.cancel_export()
+        .ConfirmExport => m.save_export()
+        .KeySaved => m.key_saved = !m.key_saved
+        .Restart => m.jobs.push(.System("reboot"))
+        .TurnOff => m.jobs.push(.System("poweroff"))
+        .Close => m.ask_to_close()
+        .StayOpen => m.stay_open()
+        .CloseNow => m.closed = true
+        .Again => m.go(if m.disk.is_none() { .Disk } else if m.how == Option<adamite.install.How>.Some(.Erase) { .Confirm } else { .Space })
+        .Change => {
+            m.choose_no_disk()
+            m.go(.Disk)
+        }
+        .Start => {}
+        .Slider(_) => {}
+        .Nothing => {}
+    }
+}
+
+/// Where to go after a row was chosen.
+priv fn Model.activate_list(mut m: Model, list: List) {
+    m.focus = match list {
+        .Layout => .List(.Variant)
+        .Region => .List(.City)
+        .Locked => .Field(.Unlock)
+        .Parts => {
+            let to: Id = .List(list)
+            let order: Vec<Act> = [.Delete, .Esp, .Root, .Home, .Resize, .New]
+            for act in order { if m.can_act(act) { to = .Act(act) } }
+            to
+        }
+        .Wifi => {
+            if m.joinable() is .Some(wifi) {
+                if !wifi.secured { return m.join() }
+                .Field(.Wifi)
+            } else { .Next }
+        }
+        _ => .Next
+    }
+}
+
+pub fn Model.choose(mut m: Model, list: List, row: u64) {
+    m.put(list, row, .Some(row))
+    match list {
+        .Layout => {
+            m.put(.Variant, 0, .Some(0))
+            m.use_layout()
+        }
+        .Variant => m.use_layout()
+        // The first city can't stand for a choice nobody made.
+        .Region => m.put(.City, 0, .None)
+        .Disk => m.disk = .Some(m.disks[row].clone())
+        .Space => m.choose_how(row)
+        .Locked => {
+            m.unlock_label = "Passphrase for partition ${m.locked[row]}"
+            m.set(.Unlock, "")
+        }
+        _ => {}
+    }
+}
+
+priv fn Model.choose_how(mut m: Model, row: u64) {
+    let how = m.hows[row].clone()
+    // The changes made before stay, for the same disk.
+    if how is .Manual(_) {
+        if m.layout is .Some(made) { if m.disk is .Some(d) { if made.is_for(d) { how = .Manual(made.clone()) } } }
+    }
+    if m.hows[row] is .Beside(max) {
+        if m.room != Option<adamite.beside.Beside>.Some(max.clone()) {
+            m.room = .Some(max.clone())
+            // Half of the room, so that neither gets too little before anyone moved the slider.
+            m.room_gb = ((adamite.disk.MIN_SIZE + max.size + 1000000000) / 2000000000).to_f64()
+        }
+    }
+    m.how = .Some(how)
+}
+
+/// Makes the installer use the chosen layout too. Otherwise a password typed on a physical keyboard would be
+/// saved with other characters than the new system gets for the same keys.
+priv fn Model.use_layout(mut m: Model) {
+    let .Some(v) = m.variant() else { return }
+    let layout = m.layouts[m.chosen(.Layout) ?? 0].item.id.clone()
+    let whole = if v.id.is_empty() { layout } else { "$layout+${v.id}" }
+    m.jobs.push(.UseLayout("[('xkb', '$whole')]"))
+}
+
+/// The text of a field, as it is after typing.
+pub fn Model.edit(mut m: Model, field: Field, text: str) {
+    if m.text(field) == text { return }
+    m.texts[field.index()] = text.clone()
+    m.message = ""
+    if field == .FullName && m.text(.Name) == m.suggested {
+        let name = adamite.user.suggest_name(text)
+        m.suggested = name.clone()
+        m.set(.Name, name)
+    }
+}
+
+priv fn Model.set(mut m: Model, field: Field, text: str) {
+    m.texts[field.index()] = text.clone()
+    m.effects.push(.Set(field))
+}
+
+/// Enter in a text field.
+priv fn Model.submit(mut m: Model, field: Field) {
+    if field == .Wifi { return m.join() }
+    if field == .Unlock { return m.unlock() }
+    let passed = false
+    for id in m.all() {
+        if passed && id is .Field(_) {
+            m.focus = id
+            return
+        }
+        if id == m.focus { passed = true }
+    }
+    m.go_on()
+}
+
+/// A key of a physical keyboard. False if the text field should have it.
+pub fn Model.key(mut m: Model, key: Key, down: bool) -> bool {
+    let enter = key == .Enter || key == .Space
+    if !down {
+        if enter {
+            m.enter_down = false
+            m.hold(false)
+        }
+        return false
+    }
+    if m.focus is .Field(_) && (key == .Left || key == .Right || key == .Space) { return false }
+    m.ring = true
+    match key {
+        .Escape => m.escape()
+        .Tab => m.tab(1)
+        .BackTab => m.tab(-1)
+        .Up => m.step(.Up)
+        .Down => m.step(.Down)
+        .Left => m.step(.Left)
+        .Right => m.step(.Right)
+        _ => {
+            if !m.enter_down { if m.focus == .Start { m.hold(true) } else { m.activate_focus() } }
+            m.enter_down = true
+        }
+    }
+    m.fix_focus()
+    true
+}
+
+priv fn Model.tab(mut m: Model, by: i64) {
+    let all = m.all()
+    for i in 0..all.len() {
+        if all[i] != m.focus { continue }
+        m.focus = all[((i + all.len()).to_i64() + by).to_u64() % all.len()]
+        return
+    }
+}
+
+/// Moves the focus, in a list or a slider first.
+priv fn Model.step(mut m: Model, to: adamite.pad.Button) {
+    let back = to == .Up || to == .Left
+    let sideways = to == .Left || to == .Right
+    if m.focus is .Slider(slider) { if sideways { return m.nudge(slider, if back { -1.0 } else { 1.0 }) } }
+    // In a list, up and down also select. At its ends they leave it.
+    if m.focus is .List(list) {
+        let at = m.at(list)
+        if !sideways && back && at > 0 { return m.choose(list, at - 1) }
+        if !sideways && !back && at + 1 < m.len(list) { return m.choose(list, at + 1) }
+    }
+    let rows = m.rows()
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            if rows[r][c] != m.focus { continue }
+            if sideways {
+                if back && c > 0 { m.focus = rows[r][c - 1] }
+                if !back && c + 1 < rows[r].len() { m.focus = rows[r][c + 1] }
+                return
+            }
+            if back && r == 0 || !back && r + 1 == rows.len() { return }
+            let next = rows[if back { r - 1 } else { r + 1 }].clone()
+            // Below or above, as far as rows with another number of things have that.
+            m.focus = next[(2 * c + 1) * next.len() / (2 * rows[r].len())]
+            return
+        }
+    }
+}
+
+/// Left and right change a slider's value.
+priv fn Model.nudge(mut m: Model, slider: Slider, by: f64) {
+    if slider == .Room {
+        let .Some(max) = m.room else { return }
+        let step = (adamite.editor.less(max.size, adamite.disk.MIN_SIZE).to_f64() / 100000000000.0 + 0.5).floor()
+        if step < 1.0 { step = 1.0 }
+        m.set_room(m.room_gb + if m.shrinks() { -by * step } else { by * step })
+        return
+    }
+    let .Some(old) = m.card else { return }
+    let step = ((old.max - old.min) / 100.0 + 0.5).floor()
+    if step < 64.0 { step = 64.0 }
+    m.set_card(old.value + by * step)
+}
+
+priv fn Model.set_card(mut m: Model, value: f64) {
+    let .Some(old) = m.card else { return }
+    let card = old.clone()
+    card.value = if value > card.max { card.max } else { value }
+    if card.value < card.min { card.value = card.min }
+    m.card = .Some(card)
+}
+
+/// The handle was dragged to a place from 0 on the left to 1.
+pub fn Model.slide(mut m: Model, slider: Slider, place: f64) {
+    m.ring = false
+    m.focus = .Slider(slider)
+    let at = if place < 0.0 { 0.0 } else if place > 1.0 { 1.0 } else { place }
+    if slider == .Room {
+        m.set_room((if m.shrinks() { 1.0 - at } else { at }) * m.room_span())
+    } else if m.card is .Some(card) {
+        m.set_card(card.min + at * (card.max - card.min))
+    }
+}
+
+/// Asks before it closes. Not while it's changing a disk or saving something, which would be left unfinished.
+pub fn Model.ask_to_close(mut m: Model) {
+    if m.closing || !m.shows(.Close) || m.saving { return }
+    m.hold(false)
+    m.show_keys(false)
+    m.before_closing = m.focus
+    m.closing = true
+    m.focus = .StayOpen
+    m.announce("Close the installer? ${m.closing_words()}", true)
+}
+
+priv fn Model.stay_open(mut m: Model) {
+    m.closing = false
+    m.focus = m.before_closing
+}
+
+/// What closing it now means.
+pub fn Model.closing_words(m: Model) -> str {
+    if !m.can(.CloseNow) { return "Save your recovery key first, and confirm that you did. It's shown only here." }
+    match m.page {
+        .Done => "Restart this device to start Adamite.",
+        .Failed => "Adamite wasn't installed. You can still try again, or save the log.",
+        _ => "Adamite won't be installed, and what you entered here is lost.",
+    }
+}
+
+priv fn Model.escape(mut m: Model) {
+    if m.closing {
+        m.stay_open()
+    } else if m.export_prompt {
+        m.cancel_export()
+    } else if m.card.is_some() {
+        m.close_card()
+    } else if m.keys_open {
+        m.show_keys(false)
+    } else if m.shows(.Back) {
+        m.go_back()
+    }
+}
+
+/// The last button acts after being held.
+pub fn Model.hold(mut m: Model, down: bool) {
+    if !down {
+        m.holding = false
+        return
+    }
+    // A key repeats while it's held.
+    if m.holding || m.closing || m.page != .Confirm { return }
+    m.holding = true
+    m.focus = .Start
+    m.holds += 1
+    m.after(adamite.words.HOLD, .Held(m.holds))
+}
+
+/// The window lost the keyboard, which may never say that Enter was let go.
+pub fn Model.cancel_confirmation(mut m: Model) {
+    m.enter_down = false
+    m.hold(false)
+}
+
+// The controller and the touch keyboard.
+
+priv fn Model.show_keys(mut m: Model, show: bool) {
+    m.keys_open = show
+    m.accents = .None
+    m.key_down = .None
+}
+
+pub fn Model.pad(mut m: Model, event: adamite.pad.Event) {
+    let button: adamite.pad.Button = match event {
+        .Connected(there) => {
+            m.has_pad = there
+            return
+        }
+        .Press(b) => b
+    }
+    m.repeats += 1
+    if button == .Released { return m.hold(false) }
+    m.ring = true
+    if m.keys_open { m.type_with(button) } else { m.navigate(button) }
+    m.fix_focus()
+}
+
+priv fn is_direction(b: adamite.pad.Button) -> bool { b == .Up || b == .Down || b == .Left || b == .Right }
+
+priv fn Model.navigate(mut m: Model, button: adamite.pad.Button) {
+    if is_direction(button) {
+        m.step(button)
+        m.repeat(490, 70, .Move(button))
+    } else if button == .B {
+        m.escape()
+    } else if button == .Menu {
+        m.go_on()
+    } else if button == .A {
+        if m.focus is .Field(_) { m.show_keys(true) } else if m.focus == .Start { m.hold(true) } else { m.activate_focus() }
+    }
+}
+
+priv fn Model.type_with(mut m: Model, button: adamite.pad.Button) {
+    if is_direction(button) {
+        m.keys.step(button)
+        return m.repeat(530, 110, .KeyStep(button))
+    }
+    match button {
+        .B => m.show_keys(false)
+        .Menu => m.go_on()
+        .X => {
+            m.press_key(.Backspace, false)
+            m.repeat(480, 60, .Backspace)
+        }
+        // It counts as the second press in a row, so shift locks on the next one.
+        .A => if m.keys.here() is .Some(key) { m.press_key(key.what, true) }
+        .Y => m.press_key(.Space, true)
+        .Lt => m.press_key(.Shift, true)
+        .Lb => m.press_key(.Page, true)
+        .Rt => m.press_key(.Enter, true)
+        _ => {}
+    }
+}
+
+/// Does it again and again until something else is pressed or let go.
+priv fn Model.repeat(mut m: Model, first: u64, every: u64, what: Repeat) {
+    m.after(first, .Again { press: m.repeats, what, every })
+}
+
+priv fn Model.press_key(mut m: Model, what: adamite.keys.What, twice: bool) {
+    let typing = m.focus is .Field(_)
+    match what {
+        .Shift => m.keys.press_shift(twice)
+        .Page => m.keys.press_page()
+        .Enter => {
+            // Or the controller would stay on the last letter of the password.
+            m.keys = adamite.keys.Keyboard {}
+            if m.focus is .Field(field) { m.submit(field) }
+        }
+        .Backspace => if typing { m.effects.push(.Backspace) }
+        .Space => if typing { m.effects.push(.Type(32)) }
+        .Char(c) => {
+            if typing { m.effects.push(.Type(c)) }
+            m.keys.typed()
+        }
+    }
+}
+
+/// A finger landed on a key, which acts at once, so fast typing keeps its order.
+pub fn Model.touch_key(mut m: Model, i: u64, twice: bool) {
+    let keys = m.keys.keys()
+    if i >= keys.len() { return }
+    let key = keys[i]
+    m.repeats += 1
+    m.accents = .None
+    m.key_down = .Some(i)
+    m.press_key(key.what, twice)
+    if key.what == .Backspace { m.repeat(480, 60, .Backspace) }
+    if key.what is .Char(c) {
+        let chars = adamite.keys.held(c)
+        if !chars.is_empty() {
+            let start: u64 = 0
+            // Near the right edge there's only room on the left.
+            if key.column >= adamite.keys.COLUMNS / 2 {
+                chars.reverse()
+                start = chars.len() - 1
+            }
+            m.after(400, .Accents { press: m.repeats, key: i, chars, start })
+        }
+    }
+    m.fix_focus()
+}
+
+/// The finger slid this many letters sideways on a held key.
+pub fn Model.slide_key(mut m: Model, by: i64) {
+    let .Some(old) = m.accents else { return }
+    let a = old.clone()
+    let to = a.start.to_i64() + by
+    a.now = if to < 0 { 0 } else { std.num.min(to.to_u64(), a.chars.len() - 1) }
+    m.accents = .Some(a)
+}
+
+pub fn Model.release_key(mut m: Model, i: u64) {
+    // With two thumbs, the next key is pressed before the last one is let go.
+    if m.key_down != Option<u64>.Some(i) { return }
+    m.repeats += 1
+    m.key_down = .None
+    if m.accents is .Some(a) { if a.now != a.start { m.effects.push(.Swap(a.chars[a.now])) } }
+    m.accents = .None
+}
+
+// From page to page.
+
+priv fn Model.go_back(mut m: Model) {
+    let to = m.page.step(-1)
+    if m.page == .Confirm && m.recovers() || m.page == .Partitions || m.page == .Size { to = .Some(.Space) }
+    if m.page == .User { if m.how is .Some(how) {
+        if how is .Manual(_) { to = .Some(.Partitions) }
+        if how is .Beside(_) { to = .Some(.Size) }
+    } }
+    if to is .Some(page) { m.go(page) }
+}
+
+priv fn Model.go_on(mut m: Model) {
+    if m.closing || !m.shows(.Next) || !m.can(.Next) { return }
+    if m.page == .User {
+        if m.check_user() is .Some(bad) {
+            m.message = bad.1.clone()
+            m.focus = .Field(bad.0)
+            return m.announce(bad.1, true)
+        }
+    }
+    let to = m.page.step(1)
+    if m.page == .Space { if m.how is .Some(how) {
+        if how is .Recover(_) { to = .Some(.Confirm) }
+        if how is .Manual(_) { to = .Some(.Partitions) }
+        if how is .Beside(_) { to = .Some(.Size) }
+    } }
+    if m.page == .Size {
+        if m.sized() is .Some(way) { m.how = .Some(.Beside(way.clone())) }
+        to = .Some(.User)
+    }
+    if m.page == .Partitions {
+        if m.layout is .Some(l) { m.how = .Some(.Manual(l.clone())) }
+        to = .Some(.User)
+    }
+    if to is .Some(page) { m.go(page) }
+}
+
+pub fn Model.go(mut m: Model, page: adamite.words.Page) {
+    m.show_keys(false)
+    m.hold(false)
+    m.export_note = ""
+    m.page = page
+    match page {
+        // Without the internet, downloading can't work.
+        .Confirm => if !m.recovers() && m.online.is_none() && m.can_offline { m.offline = true }
+        .Disk => m.jobs.push(.Disks)
+        .Network => m.jobs.push(.Networks)
+        .Space => m.look_for_room()
+        .Partitions => m.open_parts()
+        _ => {}
+    }
+    let list: Option<List> = match page {
+        .Network => .Some(.Wifi), .Keyboard => .Some(.Layout), .TimeZone => .Some(.Region), .Disk => .Some(.Disk),
+        .Space => .Some(.Space), .Partitions => .Some(.Parts), _ => .None,
+    }
+    m.focus = match page {
+        .User => .Field(.FullName), .Size => .Slider(.Room), .Confirm => .Back,
+        .Done => if m.recovery.is_empty() { .Restart } else { .KeySaved }
+        .Failed => .Again, _ => .Next,
+    }
+    if list is .Some(l) { if m.len(l) > 0 { m.focus = .List(l) } }
+    m.fix_focus()
+}
+
+priv fn Model.choose_no_disk(mut m: Model) {
+    m.disk = .None
+    m.put(.Disk, 0, .None)
+}
+
+priv fn Model.user(m: Model) -> adamite.user.User {
+    adamite.user.User {
+        full_name: m.text(.FullName).trim(), name: m.text(.Name), password: m.text(.Password),
+        uid: if m.own_ids { adamite.user.parse_id(m.text(.Uid)) } else { 1000 },
+        gid: if m.own_ids { adamite.user.parse_id(m.text(.Gid)) } else { 1000 },
+    }
+}
+
+/// The first problem, and the field to fix it in.
+priv fn Model.check_user(m: Model) -> Option<(Field, str)> {
+    let u = m.user()
+    if adamite.user.check_name(u.name, adamite.user.RESERVED) is .Some(e) { return .Some((.Name, e.clone())) }
+    if adamite.user.check_full_name(u.full_name) is .Some(e) { return .Some((.FullName, e.clone())) }
+    if adamite.user.check_password(u.password) is .Some(e) { return .Some((.Password, e.clone())) }
+    if u.password != m.text(.Repeated) { return .Some((.Repeated, "The two passwords are different.")) }
+    if !adamite.user.is_id(u.uid) { return .Some((.Uid, adamite.user.BAD_UID)) }
+    if !adamite.user.is_id(u.gid) { return .Some((.Gid, adamite.user.BAD_GID)) }
+    if adamite.install.check_hostname(m.text(.Hostname)) is .Some(e) { return .Some((.Hostname, e.clone())) }
+    .None
+}
+
+priv fn Model.join(mut m: Model) {
+    let .Some(wifi) = m.joinable() else { return }
+    if !m.joining.is_empty() { return }
+    m.joining = wifi.name.clone()
+    m.show_keys(false)
+    m.jobs.push(.Join { wifi: wifi.clone(), password: m.text(.Wifi) })
+}
+
+/// The ways to install on the chosen disk. Looking at Windows can take a few seconds.
+priv fn Model.look_for_room(mut m: Model) {
+    m.room_look += 1
+    let .Some(disk) = m.disk else { return }
+    m.hows = []
+    m.locked = []
+    m.put(.Locked, 0, .None)
+    m.put(.Space, 0, .None)
+    m.space_note = "Looking at what's on the disk…"
+    m.jobs.push(.Room { look: m.room_look, disk: disk.clone(), unlocked: m.unlocked.clone() })
+}
+
+priv fn same_way(a: adamite.install.How, chosen: Option<adamite.install.How>) -> bool {
+    let .Some(b) = chosen else { return false }
+    if a is .Manual(_) && b is .Manual(_) { return true }
+    // The chosen one was made smaller with the slider.
+    if a is .Beside(x) { if b is .Beside(y) { return x.shrink.is_some() == y.shrink.is_some() && number(x) == number(y) } }
+    a == b
+}
+
+priv fn number(way: adamite.beside.Beside) -> u32 { if way.shrink is .Some(s) { s.number } else { 0 } }
+
+pub fn Model.show_room(
+    mut m: Model, disk: adamite.disk.Disk, found: Result<Vec<adamite.beside.Beside>, adamite.run.Problem>, esps: Vec<u32>, recoveries: Vec<adamite.recovery.Recovery>,
+) {
+    // Someone went back and chose another disk meanwhile.
+    if m.disk != Option<adamite.disk.Disk>.Some(disk.clone()) { return }
+    // After a failed installation this is the same disk with other things on it.
+    m.fedora_esps = esps.clone()
+    m.hows = []
+    m.locked = []
+    let free = false
+    let why = ""
+    match found {
+        .Ok(ways) => for way in ways {
+            // In free space, nothing gets smaller, so there's nothing to unlock.
+            if way.shrink.is_none() { free = true }
+            m.hows.push(.Beside(way.clone()))
+        }
+        .Err(e) => why = e.why.clone()
+    }
+    if !free {
+        for p in disk.parts {
+            if p.fstype == "crypto_LUKS" && p.size > adamite.disk.MIN_SIZE && m.unlocked.get_view(disk.partition(p.number)).is_none() { m.locked.push(p.number) }
+        }
+    }
+    m.space_note = if why.is_empty() {
+        ""
+    } else if m.locked.is_empty() {
+        "Adamite can't go next to what's there. $why"
+    } else {
+        "To install Adamite next to the system on an encrypted partition, unlock it first. Adamite can't go next to what's there. $why"
+    }
+    for r in recoveries { m.hows.push(.Recover(r.clone())) }
+    m.hows.push(.Erase)
+    m.hows.push(.Manual(adamite.editor.Layout.new(disk)))
+    let row: Option<u64> = .None
+    for i in 0..m.hows.len() { if row.is_none() && same_way(m.hows[i], m.how) { row = .Some(i) } }
+    if row is .Some(i) {
+        m.choose(.Space, i)
+    } else {
+        m.how = .None
+        m.put(.Space, 0, .None)
+    }
+    if m.page == .Space { m.focus = .List(.Space) }
+}
+
+priv fn Model.unlock(mut m: Model) {
+    let .Some(row) = m.chosen(.Locked) else { return }
+    let .Some(disk) = m.disk else { return }
+    if row >= m.locked.len() || m.unlocking { return }
+    m.unlocking = true
+    m.unlock_label = "Unlocking…"
+    m.show_keys(false)
+    m.jobs.push(.Unlock { number: m.locked[row], partition: disk.partition(m.locked[row]), passphrase: m.text(.Unlock) })
+}
+
+/// A new layout for another disk. The changes for the same disk stay.
+pub fn Model.open_parts(mut m: Model) {
+    let .Some(disk) = m.disk else { return }
+    let kept = if m.layout is .Some(l) { l.is_for(disk) } else { false }
+    if !kept { m.layout = .Some(adamite.editor.Layout.new(disk)) }
+    m.card = .None
+    m.refresh_parts()
+}
+
+/// The Wi-Fi profile to keep, if any.
+pub fn Model.kept_wifi(m: Model) -> Option<str> { if m.remember_wifi && !m.recovers() { m.active_wifi.clone() } else { .None } }
+
+/// The last check before the disk: nothing happens unless everything was chosen.
+priv fn Model.install(mut m: Model) {
+    let .Some(disk) = m.disk else { return }
+    let .Some(how) = m.how else { return }
+    let .Some(variant) = m.variant() else { return }
+    let .Some(zone) = m.zone() else { return }
+    let unlock = ""
+    if how is .Beside(way) { if way.shrink is .Some(s) { unlock = (m.unlocked.get_view(disk.partition(s.number)) ?? "").to_owned() } }
+    let choices = adamite.install.Choices {
+        disk: disk.clone(), user: m.user(), reserved: adamite.user.RESERVED, layout: m.layouts[m.chosen(.Layout) ?? 0].item.id.clone(),
+        variant: variant.id.clone(), time_zone: zone.id.clone(), hostname: m.text(.Hostname), wifi: m.kept_wifi(),
+        source: if m.recovers() || m.offline { .ThisStick } else { .Download }, how: how.clone(), recovery_key: .None, unlock,
+    }
+    m.recovery = ""
+    m.key_saved = false
+    m.doing = adamite.words.step_words(how, .Checking)
+    m.download = .None
+    m.jobs.push(.Install { choices, encrypts: m.encrypts() })
+    m.go(.Installing)
+}
+
+pub fn Model.export_label(m: Model) -> str { if m.page == .Done { "Save recovery key to USB" } else { "Save log to USB" } }
+pub fn Model.export_warning(m: Model) -> str { if m.page == .Done { adamite.words.SAVE_KEY } else { adamite.words.SAVE_LOG } }
+
+priv fn Model.cancel_export(mut m: Model) {
+    m.export_prompt = false
+    m.export_destination = .None
+    m.export_note = ""
+    m.focus = .SaveExport
+}
+
+priv fn Model.find_export(mut m: Model) {
+    let .Some(disk) = m.disk else { return }
+    m.export_prompt = true
+    m.export_search += 1
+    m.export_note = "Looking for a USB drive…"
+    m.focus = .CancelExport
+    m.announce(m.export_warning(), true)
+    m.jobs.push(.FindExport { search: m.export_search, disk: disk.clone() })
+}
+
+priv fn Model.save_export(mut m: Model) {
+    let .Some(to) = m.export_destination else { return }
+    let key: Option<str> = if m.page == .Done { .Some(m.recovery.clone()) } else { .None }
+    m.jobs.push(.SaveExport { disk: to.0.clone(), destination: to.1.clone(), key })
+    m.export_destination = .None
+    m.export_prompt = false
+    m.saving = true
+    m.export_note = "Saving… Keep the USB drive connected."
+    m.announce("Saving… Keep the USB drive connected.", false)
+}
+
+pub fn Model.show_failure(mut m: Model, failure: adamite.install.Failure, log: str) {
+    let disk = "The disk has already been erased."
+    if !failure.disk_changed {
+        disk = "Nothing on the disk was changed."
+    } else if m.recovers() {
+        disk = "Recovery may have changed the disk or firmware."
+    } else if m.how != Option<adamite.install.How>.Some(.Erase) {
+        disk = "The disk has already been changed."
+    }
+    m.failure = "${failure.reason}\n$disk"
+    m.announce(failure.reason, true)
+    m.log = log.clone()
+    m.go(.Failed)
+}

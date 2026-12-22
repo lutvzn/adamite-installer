@@ -1,0 +1,402 @@
+/// The tests of ../src/model.rs. Timers don't run here: a test takes them from `jobs` and gives them back itself.
+/// Not here: the power menu and finding things by their name, which only the GTK and Qt windows use.
+namespace adamite.model
+
+fn disk(seq: u64) -> adamite.disk.Disk {
+    adamite.disk.Disk {
+        seq, size: 512110190592, model: "Disk", serial: "123", kind: .Internal, partitions: 2, windows: true,
+        parts: [
+            adamite.disk.Part { number: 1, start: MIB, size: 100 * MIB, fstype: "vfat", kind: "EFI System", label: "" },
+            adamite.disk.Part { number: 2, start: 200 * MIB, size: 400000 * MIB, fstype: "ntfs", kind: "Microsoft basic data", label: "" },
+        ],
+    }
+}
+
+fn group(id: str, items: Vec<str>) -> adamite.lists.Group {
+    let all: Vec<adamite.lists.Item> = []
+    for i in items { all.push(adamite.lists.Item { id: i.clone(), name: i.clone() }) }
+    adamite.lists.Group { item: adamite.lists.Item { id: id.clone(), name: id.clone() }, items: all }
+}
+
+fn model() -> Model {
+    let m = Model.new([group("de", ["", "neo"]), group("us", [""])], [group("Africa", ["Abidjan", "Accra"]), group("Europe", ["Berlin"])])
+    m.take(.Disks([disk(1), disk(2)]))
+    m.jobs = []
+    m
+}
+
+fn tap(mut m: Model, key: Key) {
+    let _ = m.key(key, true)
+    let _ = m.key(key, false)
+}
+
+/// Lets every timer that was started run out.
+fn time_passes(mut m: Model) {
+    let jobs = m.jobs.clone()
+    m.jobs = []
+    for job in jobs { if job is .After { later, .. } { m.take(.Later(later.clone())) } }
+}
+
+fn effects(mut m: Model) -> Vec<Effect> {
+    let all = m.effects.clone()
+    m.effects = []
+    all
+}
+
+fn no_recoveries() -> Vec<adamite.recovery.Recovery> { [] }
+
+test "no disk is chosen by itself" {
+    let m = model()
+    m.page = .Disk
+    m.focus = .List(.Disk)
+    assert m.chosen(.Disk).is_none() && !m.can(.Next)
+    tap(mut m, .Tab)
+    assert m.disk.is_none()
+    m.press_row(.Disk, 1)
+    assert m.disk == Option<adamite.disk.Disk>.Some(disk(2)) && m.focus == .Next
+    // It's gone, and another one is in its place.
+    m.take(.Disks([disk(1), disk(3)]))
+    assert m.disk.is_none() && m.chosen(.Disk).is_none()
+    // The same one is at another place.
+    m.press_row(.Disk, 0)
+    m.take(.Disks([disk(3), disk(1)]))
+    assert m.chosen(.Disk) == Option<u64>.Some(1) && m.disk == Option<adamite.disk.Disk>.Some(disk(1))
+}
+
+test "nothing starts without holding" {
+    let m = model()
+    m.page = .Confirm
+    m.disk = .Some(disk(1))
+    m.how = .Some(.Erase)
+    m.press(.Start)
+    assert !m.holding && m.page == .Confirm
+    m.hold(true)
+    m.hold(false)
+    m.hold(true)
+    // The first press' timer must not count for the second one.
+    m.take(.Later(.Held(1)))
+    assert m.holding
+    // Without a time zone nothing is installed. That's the last check before the disk.
+    m.take(.Later(.Held(2)))
+    assert !m.holding && m.page == .Confirm
+    for job in m.jobs { assert !(job is .Install { .. }) }
+    // With everything chosen, it is, and only after the full time.
+    m.choose(.Region, 0)
+    m.choose(.City, 0)
+    m.jobs = []
+    m.hold(true)
+    assert m.jobs.len() == 1
+    if m.jobs[0] is .After { ms, .. } { assert ms == adamite.words.HOLD } else { assert false }
+    time_passes(mut m)
+    assert m.page == .Installing && m.jobs.len() == 1 && m.jobs[0] is .Install { .. }
+}
+
+test "leaving start cancels the confirmation hold" {
+    let m = model()
+    m.go(.Confirm)
+    m.press(.Start)
+    m.key(.Enter, true)
+    assert m.holding
+    tap(mut m, .Tab)
+    assert m.focus != .Start && !m.holding
+    tap(mut m, .BackTab)
+    assert m.focus == .Start
+    // A held key cannot start a new confirmation.
+    m.key(.Enter, true)
+    assert !m.holding
+    m.key(.Enter, false)
+    m.key(.Enter, true)
+    assert m.holding
+    m.cancel_confirmation()
+    assert !m.holding
+}
+
+test "moving around" {
+    let m = model()
+    m.page = .User
+    m.focus = .Field(.FullName)
+    let steps: Vec<(Key, Id)> = [
+        (.Down, .Field(.Password)), (.Down, .Field(.Hostname)), (.Tab, .ShowPassword), (.Left, .Field(.Hostname)),
+        (.Down, .OwnIds), (.Enter, .OwnIds), (.Down, .Field(.Gid)), (.BackTab, .Field(.Uid)),
+    ]
+    for s in steps {
+        tap(mut m, s.0)
+        assert m.focus == s.1
+    }
+    // In text, these belong to the caret.
+    assert !m.key(.Left, true)
+    assert !m.key(.Space, true)
+    // What has the focus goes away.
+    m.press(.OwnIds)
+    m.focus = .Field(.Uid)
+    m.fix_focus()
+    assert m.focus == .Next
+}
+
+test "a region has no city yet" {
+    let m = model()
+    m.page = .TimeZone
+    m.press_row(.Region, 0)
+    assert m.focus == .List(.City) && !m.can(.Next)
+    m.press_row(.City, 0)
+    assert m.can(.Next)
+    m.press_row(.Region, 1)
+    assert !m.can(.Next)
+}
+
+test "checks the user" {
+    let m = model()
+    m.page = .User
+    m.edit(.FullName, "José Silva")
+    assert m.text(.Name) == "jose"
+    assert effects(mut m) == [Effect.Set(.Name)]
+    m.edit(.Name, "ze")
+    m.edit(.FullName, "Ana")
+    assert m.text(.Name) == "ze"
+    m.edit(.Password, "a")
+    m.edit(.Repeated, "b")
+    m.press(.Next)
+    assert m.page == .User && m.focus == .Field(.Repeated) && !m.message.is_empty()
+    m.edit(.Repeated, "a")
+    assert m.message.is_empty()
+    m.press(.Next)
+    assert m.page == .Confirm && m.focus == .Back
+}
+
+test "room next to Windows" {
+    let m = model()
+    m.disk = .Some(disk(1))
+    let way = adamite.beside.Beside {
+        shrink: .Some(adamite.beside.Shrink { number: 2, size: 100000 * MIB }), start: 100200 * MIB, size: 300000 * MIB, esp: 1,
+        next_to: .Some("Windows"),
+    }
+    m.show_room(disk(1), .Ok([way.clone()]), [], no_recoveries())
+    assert m.how.is_none()
+    m.choose(.Space, 0)
+    m.page = .Size
+    m.focus = .Slider(.Room)
+    // Windows is on the left, so the handle goes left for more room.
+    let before = m.handle(.Room)
+    let size = (m.sized() ?? way.clone()).size
+    tap(mut m, .Left)
+    assert m.handle(.Room) < before && (m.sized() ?? way.clone()).size > size
+    m.slide(.Room, 0.0)
+    assert m.sized().is_some() && (m.sized() ?? way.clone()).size <= way.size
+    m.slide(.Room, 1.0)
+    let least = (m.sized() ?? way.clone()).size
+    assert least < way.size && least + MIB >= adamite.disk.MIN_SIZE
+}
+
+test "partitions by hand" {
+    let m = model()
+    m.disk = .Some(disk(1))
+    m.page = .Partitions
+    m.open_parts()
+    assert !m.can(.Next) && !m.can(.Act(.Undo))
+    m.press_row(.Parts, 1)
+    assert m.can(.Act(.Delete))
+    m.press(.Act(.Delete))
+    m.press(.Act(.New))
+    if m.card is .Some(c) { assert c.kind == 0 } else { assert false }
+    assert !m.can(.Next)
+    m.press(.CardOk)
+    assert m.card.is_none() && m.can(.Act(.Undo))
+    // What's drawn never overlaps, and even a thin piece can be seen.
+    let end = 0.0
+    for piece in m.parts_bar(800.0) {
+        assert piece.start >= end && piece.size >= 8.0
+        end = piece.start + piece.size
+    }
+}
+
+test "reusing home locks resize and turns off encryption" {
+    let m = model()
+    let d = disk(1)
+    d.parts[1].fstype = "btrfs"
+    m.disk = .Some(d.clone())
+    m.has_tpm = true
+    m.go(.Partitions)
+    // The EFI partition is selected first.
+    assert !m.can(.Act(.Home))
+    let row: u64 = 0
+    let pieces = m.pieces()
+    for i in 0..pieces.len() { if pieces[i] is .Slot(n) { if n == 1 { row = i } } }
+    m.press_row(.Parts, row)
+    assert m.can(.Act(.Home)) && m.can(.Act(.Resize))
+    m.press(.Act(.Home))
+    assert m.selected_home() && !m.can(.Act(.Resize)) && !m.can(.Act(.Delete)) && !m.can(.Act(.Root))
+    assert m.line(.Parts, row).about.contains("/home")
+    assert m.part_note.contains("UID and GID") && m.part_note.contains("default subvolume")
+    m.press_row(.Parts, row)
+    assert m.focus == .Act(.Home)
+    m.take(.Pad(.Press(.A)))
+    assert !m.selected_home() && m.can(.Act(.Resize))
+    tap(mut m, .Enter)
+    assert m.selected_home()
+    m.press_row(.Parts, m.len(.Parts) - 1)
+    m.press(.Act(.New))
+    m.press(.CardOk)
+    m.press(.Next)
+    assert m.page == .User
+    m.go(.Confirm)
+    assert m.encrypt && !m.shows(.Encrypt) && !m.encrypts()
+    let how = ""
+    let ids = ""
+    let encryption = ""
+    for s in m.summary() {
+        if s.0 == "How" { how = s.1.clone() }
+        if s.0 == "User and group ID" { ids = s.1.clone() }
+        if s.0 == "Encryption" { encryption = s.1.clone() }
+    }
+    assert how.contains("for /home") && how.contains("UID and GID") && ids == "1000 and 1000"
+    assert encryption.contains("/home partition stays unencrypted")
+    m.go(.Partitions)
+    m.press_row(.Parts, row)
+    m.press(.Act(.Home))
+    m.press(.Next)
+    m.go(.Confirm)
+    assert m.shows(.Encrypt) && m.encrypts()
+}
+
+test "the touch keyboard" {
+    let m = model()
+    m.page = .User
+    m.press_field(.FullName, true)
+    assert m.keys_open
+    let e: u64 = 99
+    let keys = m.keys.keys()
+    for i in 0..keys.len() { if keys[i].what == .Char('e') { e = i } }
+    m.touch_key(e, false)
+    assert effects(mut m) == [Effect.Type('e')]
+    time_passes(mut m)
+    assert m.accents.is_some()
+    m.slide_key(1)
+    m.release_key(e)
+    assert effects(mut m) == [Effect.Swap(0xe9)]
+    // The controller: its first button types, B closes the keyboard and not the page.
+    m.take(.Pad(.Press(.A)))
+    assert effects(mut m) == [Effect.Type('g')]
+    m.take(.Pad(.Press(.B)))
+    assert !m.keys_open && m.page == .User
+}
+
+test "Wi-Fi consent is only for the active profile" {
+    let m = model()
+    m.page = .Confirm
+    assert !m.all().contains(.RememberWifi)
+    m.set_active_wifi(.Some("a"))
+    assert !m.remember_wifi
+    m.press(.RememberWifi)
+    m.set_active_wifi(.Some("a"))
+    assert m.remember_wifi && m.kept_wifi() == Option<str>.Some("a")
+    m.set_active_wifi(.Some("b"))
+    assert !m.remember_wifi && m.kept_wifi().is_none()
+    m.set_active_wifi(.None)
+    assert !m.all().contains(.RememberWifi)
+}
+
+test "the recovery key and saving gate the last pages" {
+    let m = model()
+    m.page = .Done
+    m.disk = .Some(disk(1))
+    assert m.all().contains(.Restart)
+    m.recovery = "key"
+    assert !m.all().contains(.Restart)
+    m.press(.KeySaved)
+    assert m.all().contains(.Restart)
+    m.export_prompt = true
+    assert m.all() == [Id.CancelExport]
+    tap(mut m, .Escape)
+    assert m.focus == .SaveExport
+    m.saving = true
+    assert m.rows().is_empty()
+    m.page = .Failed
+    assert m.rows().is_empty()
+    m.press(.Again)
+    m.press(.Change)
+    assert m.page == .Failed
+}
+
+fn interrupted() -> adamite.recovery.Recovery { .Interrupted { esp: 2, original: 1 } }
+
+test "recovery skips the user and simplifies the last page" {
+    let m = model()
+    m.disk = .Some(disk(1))
+    m.how = .Some(.Recover(interrupted()))
+    m.page = .Space
+    m.can_offline = true
+    m.has_tpm = true
+    m.active_wifi = .Some("home")
+    m.remember_wifi = true
+    m.press(.Next)
+    assert m.page == .Confirm && m.progress() == "6 of 6" && !m.offline
+    assert !m.shows(.Offline) && !m.shows(.RememberWifi) && !m.shows(.Encrypt)
+    let names: Vec<str> = []
+    for s in m.summary() { names.push(s.0.clone()) }
+    assert names == ["Disk", "How"]
+    assert !m.encrypts() && m.kept_wifi().is_none()
+    // Back goes to Space, not User.
+    m.disk = .None
+    m.press(.Back)
+    assert m.page == .Space
+}
+
+test "a failed recovery says what it may have changed" {
+    let m = model()
+    m.disk = .Some(disk(1))
+    m.how = .Some(.Recover(interrupted()))
+    m.show_room(disk(1), .Ok([]), [], [interrupted()])
+    assert m.line(.Space, 0).title == interrupted().words().0
+    m.show_failure(adamite.install.Failure { reason: "failed", disk_changed: true }, "")
+    assert m.failure.contains("Recovery may have changed the disk or firmware.") && !m.failure.contains("erased")
+    m.show_failure(adamite.install.Failure { reason: "failed", disk_changed: false }, "")
+    assert m.failure.contains("Nothing on the disk was changed.")
+}
+
+test "closing asks first" {
+    let m = model()
+    m.page = .User
+    m.focus = .Field(.Name)
+    m.keys_open = true
+    m.press(.Close)
+    assert m.closing && !m.closed && !m.keys_open && m.focus == .StayOpen
+    // Nothing behind it can be reached.
+    m.press(.Back)
+    m.pad(.Press(.Menu))
+    assert m.closing && m.page == .User
+    tap(mut m, .Escape)
+    assert !m.closing && !m.closed && m.focus == .Field(.Name) && m.page == .User
+    m.ask_to_close()
+    tap(mut m, .Enter)
+    assert !m.closing && !m.closed
+    m.ask_to_close()
+    tap(mut m, .Tab)
+    tap(mut m, .Enter)
+    assert m.closed
+}
+
+test "it can't close while installing, or before the recovery key is saved" {
+    let m = model()
+    m.page = .Confirm
+    m.hold(true)
+    m.ask_to_close()
+    assert m.closing && !m.holding
+    m.hold(true)
+    assert !m.holding
+    tap(mut m, .Escape)
+    m.page = .Installing
+    m.ask_to_close()
+    m.press(.Close)
+    assert !m.closing
+    m.page = .Done
+    m.recovery = "key"
+    m.ask_to_close()
+    m.press(.CloseNow)
+    tap(mut m, .Tab)
+    tap(mut m, .Enter)
+    assert !m.closed && !m.closing
+    m.key_saved = true
+    m.ask_to_close()
+    m.press(.CloseNow)
+    assert m.closed
+}

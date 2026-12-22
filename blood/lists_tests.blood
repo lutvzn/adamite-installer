@@ -1,0 +1,28 @@
+/// The tests of ../src/lists.rs.
+namespace adamite.lists
+
+fn item(id: str, name: str) -> Item { Item { id: id.clone(), name: name.clone() } }
+
+test "layouts and variants" {
+    let list = "! model\n  pc105           Generic\n\n! layout\n  us              English (US)\n  br              Portuguese (Brazil)\n  custom          A user-defined custom Layout\n\n! variant\n  intl            us: English (US, intl., with dead keys)\n  x  zz: Unknown\n! option\n  grp  Switching\n"
+    let groups = parse_layouts(list)
+    assert groups.len() == 2
+    assert groups[0].item == item("us", "English (US)")
+    assert groups[0].items == [item("", "Standard"), item("intl", "English (US, intl., with dead keys)")]
+    assert groups[1].items == [item("", "Standard")]
+    assert parse_layouts("")[0].item.id == "us"
+}
+
+test "time zones by region" {
+    let countries = "#code\nBR\tBrazil\nAR\tArgentina\nSG\tSingapore\n"
+    let zones = "# comment\nBR\t-2332-04637\tAmerica/Sao_Paulo\tBrazil (southeast)\nAR\t-3436-05827\tAmerica/Argentina/Buenos_Aires\tBuenos Aires\nSG\t+0117+10351\tAsia/Singapore\n"
+    let groups = parse_time_zones(zones, countries)
+    assert groups.len() == 3
+    assert groups[0].item.name == "America" && groups[1].item.name == "Asia" && groups[2].item.name == "UTC"
+    assert groups[0].items == [
+        item("America/Argentina/Buenos_Aires", "Buenos Aires, Argentina"),
+        item("America/Sao_Paulo", "Sao Paulo, Brazil"),
+    ]
+    assert groups[1].items == [item("Asia/Singapore", "Singapore")]
+    assert parse_time_zones("", "").len() == 1
+}

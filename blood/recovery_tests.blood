@@ -1,0 +1,35 @@
+/// The tests of ../src/recovery.rs that need no installed system.
+namespace adamite.recovery
+
+test "only accepts Adamite's own images" {
+    let image = "ostree-unverified-registry:ghcr.io/adamitelinux/adamite"
+    assert supported_origin("[origin]\ncontainer-image-reference=$image:latest\n") == Option<str>.Some("$image:latest")
+    assert supported_origin("container-image-reference=$image:experimental") == Option<str>.Some("$image:experimental")
+    for bad in ["", "container-image-reference=$image:other", "container-image-reference=ostree-unverified-registry:ghcr.io/x/y:latest"] {
+        assert supported_origin(bad).is_none()
+    }
+}
+
+test "names deployments and compares accounts" {
+    let sum = std.text.repeat("a", 64)
+    let .Some(good) = adamite.json.parse("{\"checksum\":\"$sum\",\"serial\":2}") else { assert false; return }
+    let .Some(bad) = adamite.json.parse("{\"checksum\":\"../x\",\"serial\":2}") else { assert false; return }
+    assert deployment_name(good) == Option<str>.Some("$sum.2") && deployment_name(bad).is_none()
+    assert parse_accounts("root:x:0:0:root:/root:/bin/bash\nana:x:1000:1001:Ana:/var/home/ana:/bin/bash\nbad\n") == ["ana:1000:1001:/var/home/ana"]
+    assert on_one_device("Label: none\n\tTotal devices 1 FS bytes used 1\n") && !on_one_device("Total devices 2 FS")
+}
+
+test "never goes through a link" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("adamite-recovery")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all("$root/ostree/repo")?
+        std.sys.write_text("$root/ostree/repo/config", "")?
+        std.sys.Fs.symlink("$root/ostree", "$root/linked")?
+        assert real_path(root, "ostree/repo", true)? == "$root/ostree/repo" && real_path(root, "ostree/repo/config", false)? != ""
+        for bad in [("ostree/repo", false), ("ostree/repo/config", true), ("linked/repo", true), ("none", true)] {
+            assert (try real_path(root, bad.0, bad.1)).is_err()
+        }
+    }
+}

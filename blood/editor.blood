@@ -1,0 +1,379 @@
+/// Partitioning by hand. Changes are only planned here, and written to the disk when installing.
+/// A port of ../src/editor.rs.
+namespace adamite.editor
+
+pub const MIB: u64 = 1048576
+pub const LINUX: str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+pub const EFI: str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+const MICROSOFT: str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+/// The smallest partition that can be made, and the smallest EFI partition.
+pub const MIN_PART: u64 = 104857600
+
+/// The partitions that can be made.
+@derive(Copy, Eq, Show)
+pub enum Fs { Btrfs, Ext4, Fat, Ntfs }
+
+pub fn Fs.name(fs: Fs) -> str {
+    match fs { .Btrfs => "btrfs", .Ext4 => "ext4", .Fat => "FAT", .Ntfs => "NTFS" }
+}
+
+/// The program and its arguments, without the partition.
+pub fn Fs.mkfs(fs: Fs) -> Vec<str> {
+    match fs {
+        .Btrfs => ["mkfs.btrfs", "--force"],
+        .Ext4 => ["mkfs.ext4", "-F", "-q"],
+        .Fat => ["mkfs.vfat", "-F", "32"],
+        .Ntfs => ["mkfs.ntfs", "--fast", "--force"],
+    }
+}
+
+/// A partition as it will be.
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    /// Its number now. None if it's made when installing.
+    pub number: Option<u32>
+    /// In bytes, whole MiB for new ones. A partition never moves, it only gets smaller or larger.
+    pub start: u64
+    pub size: u64
+    /// Made with this filesystem when installing, which erases it. Adamite's is always btrfs.
+    pub format: Option<Fs>
+}
+
+/// The partitions as they will be. Adamite's and the EFI partition are found by where they start.
+@derive(Eq, Show)
+pub struct Layout {
+    seq: u64
+    disk_size: u64
+    /// The partitions as they are now.
+    was: Vec<adamite.disk.Part>
+    pub new_table: bool
+    /// By where they start.
+    pub slots: Vec<Slot>
+    pub root: Option<u64>
+    pub esp: Option<u64>
+    home: Option<u64>
+}
+
+/// One line of the list: a partition, or free space.
+@derive(Copy, Eq, Show)
+pub enum Item { Slot(u64), Free { start: u64, size: u64 } }
+
+/// A change to the disk, in the order in which they are made.
+@derive(Eq, Show)
+pub enum Op {
+    /// An empty GPT partition table.
+    NewTable
+    Delete(u32)
+    /// The filesystem changes with it, unless it's formatted afterwards.
+    Resize { number: u32, size: u64, fstype: Option<str>, grow: bool }
+    SetType { number: u32, kind: str }
+    Create { start: u64, size: u64, kind: str }
+    /// Adamite's gets the label "adamite".
+    Format { start: u64, fs: Fs, root: bool }
+}
+
+pub fn up(bytes: u64) -> u64 { (bytes + MIB - 1) / MIB * MIB }
+
+pub fn down(bytes: u64) -> u64 { bytes / MIB * MIB }
+
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn Layout.new(disk: adamite.disk.Disk) -> Layout {
+    let was = disk.parts.clone()
+    was.sort_by { a, b => a.start.cmp(b.start) }
+    let slots: Vec<Slot> = []
+    let esp: Option<u64> = .None
+    for p in was {
+        slots.push(Slot { number: .Some(p.number), start: p.start, size: p.size, format: .None })
+        if esp.is_none() && p.kind == "EFI System" { esp = .Some(p.start) }
+    }
+    Layout { seq: disk.seq, disk_size: disk.size, was, new_table: false, slots, root: .None, esp, home: .None }
+}
+
+/// The place of the partition that starts there.
+pub fn Layout.at(l: Layout, start: Option<u64>) -> Option<u64> {
+    for i in 0..l.slots.len() {
+        if start == Option<u64>.Some(l.slots[i].start) { return .Some(i) }
+    }
+    .None
+}
+
+/// The EFI partition chosen, if it's one that's already there and keeps what's on it.
+pub fn Layout.kept_esp(l: Layout) -> Option<u32> {
+    if l.new_table { return .None }
+    let .Some(i) = l.at(l.esp) else { return .None }
+    if l.slots[i].format.is_none() { l.slots[i].number } else { .None }
+}
+
+pub fn Layout.is_for(l: Layout, disk: adamite.disk.Disk) -> bool { l.seq == disk.seq }
+
+priv fn Layout.was_at(l: Layout, number: u32) -> Option<adamite.disk.Part> {
+    for p in l.was {
+        if p.number == number { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// What the partition is now, if it was there already.
+pub fn Layout.part(l: Layout, slot: Slot) -> Option<adamite.disk.Part> {
+    let .Some(number) = slot.number else { return .None }
+    l.was_at(number)
+}
+
+/// GPT keeps the first and last MiB for itself.
+priv fn Layout.end(l: Layout) -> u64 { down(less(l.disk_size, MIB)) }
+
+/// The partitions and free spaces, from the start of the disk. Free space smaller than a
+/// partition can be is left out.
+pub fn Layout.items(l: Layout) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let from = MIB
+    for i in 0..l.slots.len() {
+        let slot = l.slots[i]
+        let to = down(slot.start)
+        if less(to, from) >= MIN_PART { items.push(.Free { start: from, size: to - from }) }
+        items.push(.Slot(i))
+        from = std.num.max(from, up(slot.start + slot.size))
+    }
+    let end = l.end()
+    if less(end, from) >= MIN_PART { items.push(.Free { start: from, size: end - from }) }
+    items
+}
+
+/// How large a partition can get: up to the next one, or the end.
+pub fn Layout.max_size(l: Layout, i: u64) -> u64 {
+    let next = if i + 1 < l.slots.len() { l.slots[i + 1].start } else { l.end() }
+    down(less(next, l.slots[i].start))
+}
+
+/// The filesystem it has, or will have.
+pub fn Layout.fstype(l: Layout, slot: Slot) -> str {
+    if slot.format is .Some(fs) { return fs.name() }
+    if l.part(slot) is .Some(p) { p.fstype.clone() } else { "" }
+}
+
+pub fn Layout.is_root(l: Layout, slot: Slot) -> bool { l.root == Option<u64>.Some(slot.start) }
+
+pub fn Layout.is_esp(l: Layout, slot: Slot) -> bool { l.esp == Option<u64>.Some(slot.start) }
+
+pub fn Layout.is_home(l: Layout, slot: Slot) -> bool { l.home == Option<u64>.Some(slot.start) }
+
+pub fn Layout.can_be_esp(l: Layout, slot: Slot) -> bool {
+    let fs = l.fstype(slot)
+    fs == "vfat" || fs == "FAT"
+}
+
+pub fn Layout.can_be_home(l: Layout, slot: Slot) -> bool {
+    if l.is_root(slot) || l.is_esp(slot) || slot.format.is_some() { return false }
+    let .Some(p) = l.part(slot) else { return false }
+    p.start == slot.start && p.size == slot.size && (p.fstype == "ext4" || p.fstype == "btrfs")
+}
+
+pub fn Layout.set_home(mut l: Layout, start: Option<u64>) {
+    if start.is_none() {
+        l.home = .None
+    } else if l.at(start) is .Some(i) {
+        if l.can_be_home(l.slots[i]) { l.home = start }
+    }
+}
+
+pub fn Layout.home_partition(l: Layout) -> Option<adamite.disk.Part> {
+    let .Some(i) = l.at(l.home) else { return .None }
+    if l.can_be_home(l.slots[i]) { l.part(l.slots[i]) } else { .None }
+}
+
+/// Erases the partition table, and everything with it.
+pub fn Layout.erase_table(mut l: Layout) {
+    l.new_table = true
+    l.slots.clear()
+    l.root = .None
+    l.esp = .None
+    l.home = .None
+}
+
+pub fn Layout.delete(mut l: Layout, i: u64) {
+    let slot = l.slots[i]
+    if l.is_root(slot) { l.root = .None }
+    if l.is_esp(slot) { l.esp = .None }
+    if l.is_home(slot) { l.home = .None }
+    let _ = l.slots.remove(i) catch { std.NotFound {} => slot }
+}
+
+/// A new partition. `fs` None makes it Adamite's.
+pub fn Layout.create(mut l: Layout, start: u64, size: u64, fs: Option<Fs>, esp: bool) {
+    l.slots.push(Slot { number: .None, start, size: down(size), format: .Some(fs ?? .Btrfs) })
+    l.slots.sort_by { a, b => a.start.cmp(b.start) }
+    if fs.is_none() { l.set_root(start) }
+    if esp { l.esp = .Some(start) }
+}
+
+pub fn Layout.resize(mut l: Layout, i: u64, size: u64) {
+    if l.is_home(l.slots[i]) { return }
+    let most = l.max_size(i)
+    l.slots[i].size = std.num.min(down(size), most)
+}
+
+/// Adamite goes here, which erases it. The one that was chosen before stays as it was.
+pub fn Layout.set_root(mut l: Layout, start: u64) {
+    if l.home == Option<u64>.Some(start) { return }
+    if l.at(l.root) is .Some(old) {
+        if l.slots[old].number.is_some() { l.slots[old].format = .None }
+    }
+    l.root = .None
+    if l.at(.Some(start)) is .Some(i) {
+        l.slots[i].format = .Some(.Btrfs)
+        l.root = .Some(start)
+        if l.esp == Option<u64>.Some(start) { l.esp = .None }
+    }
+}
+
+pub fn Layout.set_esp(mut l: Layout, start: u64) {
+    if l.home != Option<u64>.Some(start) { l.esp = .Some(start) }
+}
+
+/// The first thing that keeps Adamite from being installed.
+pub fn Layout.check(l: Layout) -> Option<str> {
+    let .Some(root) = l.at(l.root) else {
+        return .Some("Choose a partition for Adamite, or make one in free space.")
+    }
+    if l.slots[root].size < adamite.disk.MIN_SIZE { return .Some("Adamite's partition needs at least 32 GB.") }
+    let .Some(esp) = l.at(l.esp) else {
+        return .Some("Make an EFI partition of at least 100 MB with FAT, or choose one.")
+    }
+    if !l.can_be_esp(l.slots[esp]) { return .Some("The EFI partition has to be FAT.") }
+    if l.home.is_some() && l.home_partition().is_none() {
+        return .Some("Choose a separate, unchanged ext4 or Btrfs partition for /home.")
+    }
+    .None
+}
+
+pub fn Layout.changed(l: Layout) -> bool { l.home.is_some() || l.new_table || !l.ops().is_empty() }
+
+/// The changes, in the order in which they are made.
+pub fn Layout.ops(l: Layout) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    if l.new_table {
+        ops.push(.NewTable)
+    } else {
+        for part in l.was {
+            let kept = false
+            for s in l.slots { if s.number == Option<u32>.Some(part.number) { kept = true } }
+            if !kept { ops.push(.Delete(part.number)) }
+        }
+        // Smaller first, which may make room.
+        for grow in [false, true] {
+            for slot in l.slots {
+                let .Some(part) = l.part(slot) else { continue }
+                if slot.size == part.size || (slot.size > part.size) != grow { continue }
+                let fstype: Option<str> = if slot.format.is_none() { .Some(part.fstype.clone()) } else { .None }
+                ops.push(.Resize { number: part.number, size: slot.size, fstype, grow })
+            }
+        }
+        for slot in l.slots {
+            let .Some(part) = l.part(slot) else { continue }
+            if l.is_root(slot) {
+                if part.kind != "Linux filesystem" { ops.push(.SetType { number: part.number, kind: LINUX }) }
+            } else if l.is_esp(slot) && part.kind != "EFI System" {
+                ops.push(.SetType { number: part.number, kind: EFI })
+            }
+        }
+    }
+    for slot in l.slots {
+        if slot.number.is_some() { continue }
+        let microsoft = slot.format == Option<Fs>.Some(.Fat) || slot.format == Option<Fs>.Some(.Ntfs)
+        let kind = if l.is_esp(slot) { EFI } else if microsoft { MICROSOFT } else { LINUX }
+        ops.push(.Create { start: slot.start, size: slot.size, kind })
+    }
+    for slot in l.slots {
+        if slot.format is .Some(fs) { ops.push(.Format { start: slot.start, fs, root: l.is_root(slot) }) }
+    }
+    ops
+}
+
+priv fn Layout.name(l: Layout, number: u32) -> str {
+    let .Some(p) = l.was_at(number) else { return "partition $number" }
+    let label = if p.label.is_empty() { p.kind.clone() } else { p.label.clone() }
+    if label.is_empty() { "partition $number" } else { "partition $number ($label)" }
+}
+
+/// The changes in plain words, for the last page before installing.
+pub fn Layout.describe(l: Layout) -> Vec<str> {
+    let words: Vec<str> = []
+    for op in l.ops() {
+        match op {
+            .NewTable => words.push("Erase the partition table, and everything on the disk")
+            .Delete(n) => words.push("Delete ${l.name(n)}")
+            .Resize { number, size, grow, .. } => {
+                let .Some(p) = l.was_at(number) else { continue }
+                let how = if grow { "larger" } else { "smaller" }
+                words.push("Make ${l.name(number)} $how, from ${adamite.disk.size(p.size)} to ${adamite.disk.size(size)}")
+            }
+            .SetType { .. } => {}
+            .Create { .. } => {}
+            .Format { start, fs, root } => {
+                let .Some(i) = l.at(.Some(start)) else { continue }
+                let slot = l.slots[i]
+                let what = if root { "for Adamite" } else if l.is_esp(slot) { "for EFI" } else { "with ${fs.name()}" }
+                if slot.number is .Some(n) {
+                    words.push("Erase ${l.name(n)} and format it $what")
+                } else {
+                    words.push("Make a ${adamite.disk.size(slot.size)} partition $what")
+                }
+            }
+        }
+    }
+    if l.home_partition() is .Some(home) {
+        words.push("Reuse ${l.name(home.number)} for /home without formatting it")
+    }
+    words
+}
+
+/// How small a partition's filesystem can get, with 1 GB to spare.
+pub fn min_size(partition: str, fstype: str) -> u64 needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let used: u64 = if fstype == "ntfs" {
+        adamite.beside.ntfs_min(partition)?
+    } else if fstype == "ext4" {
+        let blocks = number_after(run("resize2fs", ["-P", partition.clone()])?, "minimum size of the filesystem:")
+        let .Some(blocks) = blocks else {
+            fail adamite.run.Problem { why: "resize2fs didn't say how small it can get." }
+        }
+        let .Some(block) = number_after(run("dumpe2fs", ["-h", partition.clone()])?, "Block size:") else {
+            fail adamite.run.Problem { why: "dumpe2fs didn't say the block size." }
+        }
+        blocks * block
+    } else if fstype == "btrfs" {
+        let dir = "/run/adamite-look"
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail adamite.run.Problem { why: "$dir: it couldn't be made" }
+        }
+        run("mount", ["-o", "ro", partition.clone(), dir.clone()])?
+        let said = try run("btrfs", ["inspect-internal", "min-dev-size", dir.clone()])
+        let _ = run("umount", [dir.clone()]) ?? ""
+        let .Some(n) = number_after(" ${move said?}", " ") else {
+            fail adamite.run.Problem { why: "btrfs didn't say how small it can get." }
+        }
+        n
+    } else if fstype.is_empty() {
+        fail adamite.run.Problem { why: "Partitions without a filesystem can't be resized." }
+    } else {
+        fail adamite.run.Problem { why: "$fstype partitions can't be resized." }
+    }
+    up(used + 1000000000)
+}
+
+priv fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output(program, args)?
+    let said = "${out.stdout}${out.stderr}"
+    if !out.ok { fail adamite.run.Problem { why: said.trim() } }
+    said
+}
+
+pub fn number_after(said: str, before: str) -> Option<u64> {
+    let parts = said.split(before)
+    if parts.len() < 2 { return .None }
+    let words = std.text.words_views(parts[1])
+    if words.is_empty() { return .None }
+    try { Option<u64>.Some(std.num.parse_u64(words[0])?) } catch {
+        std.Malformed { .. } => .None, std.Overflow { .. } => .None,
+    }
+}

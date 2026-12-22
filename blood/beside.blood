@@ -1,0 +1,267 @@
+/// Installing next to what's on a disk. A port of ../src/beside.rs.
+namespace adamite.beside
+
+const GB: u64 = 1000000000
+/// What the other system keeps on top of what it uses, for its updates and files.
+const SPARE: u64 = 20000000000
+
+/// The partition that gets smaller, and its new size.
+@derive(Copy, Eq, Show)
+pub struct Shrink { pub number: u32, pub size: u64 }
+
+/// One way to put Adamite next to what's there.
+@derive(Eq, Show)
+pub struct Beside {
+    /// None if the space is free already.
+    pub shrink: Option<Shrink>
+    /// Where Adamite's partition goes, in bytes. Both are whole MiB.
+    pub start: u64
+    pub size: u64
+    /// The EFI partition, which Windows and Adamite share.
+    pub esp: u32
+    /// What gets smaller, such as "Windows" or "Ubuntu 24.04 LTS". None in free space.
+    pub next_to: Option<str>
+}
+
+/// The free space after a partition, up to the next one or the end: where it starts, and its size.
+priv fn free_after(parts: Vec<adamite.disk.Part>, i: u64, end: u64) -> (u64, u64) {
+    let from = adamite.editor.up(parts[i].start + parts[i].size)
+    let to = if i + 1 < parts.len() { adamite.editor.down(parts[i + 1].start) } else { end }
+    (from, adamite.editor.less(to, from))
+}
+
+/// The ways with the most room for Adamite: in free space if there's enough, or else next to Windows and
+/// each Linux that can get smaller. `min` says how small a partition can get, and `os` what Linux is on
+/// it. Both run only if there isn't enough free space. `sized` gives Adamite less room.
+pub fn rooms(
+    disk: adamite.disk.Disk,
+    min: |adamite.disk.Part| -> Result<u64, adamite.run.Problem>,
+    os: |adamite.disk.Part| -> Option<str>,
+) -> Vec<Beside> fails { adamite.run.Problem } {
+    let .Some(esp) = esp(disk) else {
+        fail adamite.run.Problem { why: "There's no EFI partition on this disk to start Adamite from." }
+    }
+    let parts = disk.parts.clone()
+    parts.sort_by { a, b => a.start.cmp(b.start) }
+    let mib = adamite.editor.MIB
+    let end = adamite.editor.down(adamite.editor.less(disk.size, mib))
+
+    let first = if parts.is_empty() { end } else { adamite.editor.down(parts[0].start) }
+    let most: (u64, u64) = (mib, adamite.editor.less(first, mib))
+    for i in 0..parts.len() {
+        let free = free_after(parts, i, end)
+        if free.1 > most.1 { most = free }
+    }
+    if most.1 >= adamite.disk.MIN_SIZE {
+        return [Beside { shrink: .None, start: most.0, size: most.1, esp, next_to: .None }]
+    }
+
+    // Windows' own partition is the largest of its data partitions. Its recovery partition is NTFS too.
+    let windows: Option<u64> = .None
+    for i in 0..parts.len() {
+        if parts[i].kind != "Microsoft basic data" { continue }
+        let larger = if windows is .Some(w) { parts[i].size >= parts[w].size } else { true }
+        if larger { windows = .Some(i) }
+    }
+    let why = ""
+    let found: Vec<(u64, str)> = []
+    if windows is .Some(i) {
+        if parts[i].fstype == "ntfs" { found.push((i, "Windows")) }
+        if parts[i].fstype == "BitLocker" {
+            why = "Windows uses BitLocker, so it can't be made smaller. Turn off BitLocker or device encryption in Windows first."
+        }
+    }
+    for i in 0..parts.len() {
+        let fs = parts[i].fstype.clone()
+        if !(fs == "ext4" || fs == "btrfs" || fs == "crypto_LUKS") || parts[i].size <= adamite.disk.MIN_SIZE { continue }
+        if os(parts[i]) is .Some(name) { found.push((i, name.clone())) }
+    }
+    let ways: Vec<Beside> = []
+    for one in found {
+        let i = one.0
+        let name = one.1.clone()
+        let keeps: u64 = match min(parts[i]) {
+            .Ok(n) => adamite.editor.up(n + SPARE),
+            .Err(e) => {
+                if why.is_empty() { why = e.why.clone() }
+                continue
+            }
+        }
+        let until = adamite.editor.up(parts[i].start + parts[i].size) + free_after(parts, i, end).1
+        let room = adamite.editor.less(until, parts[i].start + keeps)
+        if room < adamite.disk.MIN_SIZE {
+            if why.is_empty() {
+                why = "There isn't enough room next to $name. Adamite needs ${adamite.disk.MIN_SIZE / GB} GB, and $name has to keep ${keeps / GB} GB."
+            }
+            continue
+        }
+        let max = Beside {
+            shrink: .Some(Shrink { number: parts[i].number, size: 0 }), start: until - room, size: room, esp,
+            next_to: .Some(name),
+        }
+        ways.push(sized(disk, max, room))
+    }
+    if ways.is_empty() {
+        if why.is_empty() { why = "There's not enough free space, and no Windows or Linux to make smaller." }
+        fail adamite.run.Problem { why }
+    }
+    ways
+}
+
+/// The same way with less room for Adamite. Its partition stays at the end of the room, and Windows, or
+/// the free space, keeps the rest.
+pub fn sized(disk: adamite.disk.Disk, max: Beside, size: u64) -> Beside {
+    let until = max.start + max.size
+    let size = std.num.clamp(size, adamite.disk.MIN_SIZE, max.size)
+    let way = max.clone()
+    let .Some(old) = max.shrink else {
+        way.size = adamite.editor.down(size)
+        return way
+    }
+    way.start = adamite.editor.down(until - size)
+    way.size = until - way.start
+    way.shrink = .None
+    for p in disk.parts {
+        if p.number == old.number && way.start < adamite.editor.up(p.start + p.size) {
+            way.shrink = .Some(Shrink { number: old.number, size: way.start - p.start })
+        }
+    }
+    way
+}
+
+priv fn esp(disk: adamite.disk.Disk) -> Option<u32> {
+    for p in disk.parts { if p.kind == "EFI System" { return .Some(p.number) } }
+    .None
+}
+
+/// Reads a file of a mounted system, and follows its links as that system would: an absolute one from its
+/// own /. NixOS's os-release is such a link, into /nix/store.
+pub fn read_inside(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let done: Vec<str> = []
+    let todo = path.split("/")
+    todo.reverse()
+    let links: u64 = 0
+    while !todo.is_empty() {
+        let part = todo.pop() ?? ""
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            let _ = done.pop() ?? ""
+            continue
+        }
+        done.push(part)
+        let target = std.sys.Fs.read_link("$root/${std.text.join(done, "/")}") ?? ""
+        if target.is_empty() { continue }
+        links += 1
+        if links > 40 { return .None }
+        let _ = done.pop() ?? ""
+        if target.starts_with("/") { done.clear() }
+        let more = target.split("/")
+        more.reverse()
+        for m in more { todo.push(m.clone()) }
+    }
+    try { Option<str>.Some(std.sys.Fs.read_text("$root/${std.text.join(done, "/")}")?) } catch {
+        std.sys.IoError { .. } => .None, std.Malformed { .. } => .None,
+    }
+}
+
+pub fn parse_os_release(text: str) -> Option<str> {
+    for key in ["PRETTY_NAME=", "NAME="] {
+        for line in text.lines() {
+            if !line.starts_with(key) { continue }
+            let value = line[key.len()..line.len()].trim()
+            let value = std.text.trim_bytes(value) { b => b == '"' || b == '\'' }
+            if !value.is_empty() { return .Some(value) }
+            break
+        }
+    }
+    .None
+}
+
+/// The ways to put Adamite on this disk next to what's there. The encrypted partitions in `unlocked`, by
+/// their paths, are looked into too.
+pub fn look(disk: adamite.disk.Disk, unlocked: Map<str, str>) -> Vec<Beside>
+    needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    rooms(disk, { p =>
+        let path = disk.partition(p.number)
+        if p.fstype == "ntfs" {
+            try ntfs_min(path)
+        } else if p.fstype == "crypto_LUKS" {
+            try {
+                let inside = adamite.luks.look(path, unlocked.get_view(path) ?? "")?
+                defer adamite.luks.close()
+                adamite.editor.min_size(inside.at, inside.fstype)? + inside.header
+            }
+        } else {
+            try adamite.editor.min_size(path, p.fstype)
+        }
+    }, { p =>
+        let path = disk.partition(p.number)
+        if p.fstype != "crypto_LUKS" { return os_name(path, p.fstype) }
+        let .Some(pass) = unlocked.get_view(path) else { return .None }
+        let .Ok(inside) = try adamite.luks.look(path, pass) else { return .None }
+        defer adamite.luks.close()
+        os_name(inside.at, inside.fstype)
+    })?
+}
+
+/// The name of the Linux on a partition, from its os-release. Btrfs puts it in a subvolume, such as
+/// Ubuntu's @ or Fedora's root.
+pub fn os_name(partition: str, fstype: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let dir = "/run/adamite-look-os"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .None }
+    // Read only, and without replaying the journal, so nothing on it changes.
+    let options = if fstype == "btrfs" { "ro,subvolid=5" } else { "ro,noload" }
+    let .Ok(mounted) = try adamite.run.output("mount", ["-o", options, partition.clone(), dir.clone()]) else { return .None }
+    if !mounted.ok { return .None }
+    defer { let _ = try adamite.run.output("umount", [dir.clone()]) }
+    // Where a system's / can be: the filesystem itself, or one of its btrfs subvolumes.
+    for name in ["", "@", "root", "@root"] {
+        let root = "$dir/$name"
+        let places: Vec<str> = []
+        // Fedora Atomic systems, such as Bazzite or Anatase, are in ostree's deployments.
+        for stateroot in subdirs("$root/ostree/deploy") {
+            for one in subdirs("$stateroot/deploy") { places.push(one.clone()) }
+        }
+        // openSUSE's is a snapshot.
+        for one in subdirs("$root/.snapshots") { places.push("$one/snapshot") }
+        places.push(root)
+        for place in places {
+            for file in ["etc/os-release", "usr/lib/os-release"] {
+                if parse_os_release(read_inside(place, file) ?? "") is .Some(found) { return .Some(found.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn subdirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${entry.name}"
+        let .Ok(meta) = try std.sys.Fs.stat(path) else { continue }
+        if meta.kind is .Dir { found.push(path) }
+    }
+    found.sort()
+    found
+}
+
+/// How small an NTFS partition can get. Fails if Windows didn't shut down fully, or has to check it first.
+pub fn ntfs_min(partition: str) -> u64 needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output("ntfsresize", ["--info", partition.clone()])?
+    let said = "${out.stdout}${out.stderr}"
+    let .Some(n) = adamite.editor.number_after(said, "You might resize at ") else {
+        fail adamite.run.Problem { why: why_not(said) }
+    }
+    n
+}
+
+/// ntfsresize's reasons, in words for someone who only knows Windows.
+pub fn why_not(said: str) -> str {
+    if said.contains("hibernat") || said.contains("Windows cache") {
+        "Windows didn't shut down fully. Start Windows, hold Shift while you choose Shut down, and try again."
+    } else if said.contains("chkdsk") || said.contains("scheduled for check") {
+        "Windows has to check its disk first. Start Windows and restart it once, then shut it down while holding Shift, and try again."
+    } else {
+        "Windows' partition can't be made smaller."
+    }
+}

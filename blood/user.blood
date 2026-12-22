@@ -1,0 +1,129 @@
+/// The person who will use the new system. A port of ../src/user.rs.
+namespace adamite.user
+
+pub const MIN_ID: u32 = 1000
+pub const MAX_ID: u32 = 60000
+pub const BAD_UID: str = "The user ID has to be a number from 1000 to 60000."
+pub const BAD_GID: str = "The group ID has to be a number from 1000 to 60000."
+
+/// No `Show`, so that the password can't end up in a log.
+pub struct User {
+    pub full_name: str
+    pub name: str
+    pub password: str
+    pub uid: u32
+    /// Of the user's own group, which has the same name.
+    pub gid: u32
+}
+
+pub fn is_id(id: u32) -> bool { id >= MIN_ID && id <= MAX_ID }
+
+/// What's wrong, if anything. `reserved` is ../data/reserved-names.
+pub fn User.check(u: User, reserved: str) -> Option<str> {
+    if check_name(u.name, reserved) is .Some(e) { return .Some(e.clone()) }
+    if check_full_name(u.full_name) is .Some(e) { return .Some(e.clone()) }
+    if check_password(u.password) is .Some(e) { return .Some(e.clone()) }
+    if !is_id(u.uid) { return .Some(BAD_UID) }
+    if !is_id(u.gid) { return .Some(BAD_GID) }
+    .None
+}
+
+/// 0, which is never allowed, if it isn't a number.
+pub fn parse_id(text: str) -> u32 {
+    if text.is_empty() || text.len() > 9 { return 0 }
+    for i in 0..text.len() {
+        if !is_digit(text.byte(i)) { return 0 }
+    }
+    (std.num.parse_u64(text) ?? 0).to_u32()
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b == '_' }
+
+/// The same characters as Rust's `char::is_control`.
+priv fn is_control(c: u32) -> bool { c < 32 || c >= 127 && c < 160 }
+
+pub fn check_full_name(name: str) -> Option<str> {
+    // These would end the field in /etc/passwd, or the part of it that is the name.
+    for c in name.chars() {
+        if is_control(c) || c == 58 || c == 44 { return .Some("The full name can't have a colon or a comma.") }
+    }
+    .None
+}
+
+pub fn check_password(password: str) -> Option<str> {
+    if password.is_empty() { return .Some("Choose a password.") }
+    for c in password.chars() {
+        if is_control(c) { return .Some("The password has a character that can't be typed when logging in.") }
+    }
+    .None
+}
+
+pub fn check_name(name: str, reserved: str) -> Option<str> {
+    if name.is_empty() { return .Some("Choose a username.") }
+    if name.len() > 32 { return .Some("The username can't be longer than 32 characters.") }
+    if !is_letter(name.byte(0)) { return .Some("The username has to start with a small letter.") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_letter(b) || is_digit(b) || b == '-') {
+            return .Some("The username can only have small letters, digits, - and _.")
+        }
+    }
+    if reserved.lines().contains(name) || name.starts_with("nixbld") {
+        return .Some("The system already uses this username. Choose another one.")
+    }
+    .None
+}
+
+/// Every letter that is one of a to z with accents, from Unicode's decompositions, as the letter and then those.
+const ACCENTED: [str; 25] = [
+    "aÀÁÂÃÄÅàáâãäåĀāĂăĄąǍǎǞǟǠǡǺǻȀȁȂȃȦȧḀḁẠạẢảẤấẦầẨẩẪẫẬậẮắẰằẲẳẴẵẶặÅ",
+    "bḂḃḄḅḆḇ",
+    "cÇçĆćĈĉĊċČčḈḉ",
+    "dĎďḊḋḌḍḎḏḐḑḒḓ",
+    "eÈÉÊËèéêëĒēĔĕĖėĘęĚěȄȅȆȇȨȩḔḕḖḗḘḙḚḛḜḝẸẹẺẻẼẽẾếỀềỂểỄễỆệ",
+    "fḞḟ",
+    "gĜĝĞğĠġĢģǦǧǴǵḠḡ",
+    "hĤĥȞȟḢḣḤḥḦḧḨḩḪḫẖ",
+    "iÌÍÎÏìíîïĨĩĪīĬĭĮįİǏǐȈȉȊȋḬḭḮḯỈỉỊị",
+    "jĴĵǰ",
+    "kĶķǨǩḰḱḲḳḴḵK",
+    "lĹĺĻļĽľḶḷḸḹḺḻḼḽ",
+    "mḾḿṀṁṂṃ",
+    "nÑñŃńŅņŇňǸǹṄṅṆṇṈṉṊṋ",
+    "oÒÓÔÕÖòóôõöŌōŎŏŐőƠơǑǒǪǫǬǭȌȍȎȏȪȫȬȭȮȯȰȱṌṍṎṏṐṑṒṓỌọỎỏỐốỒồỔổỖỗỘộỚớỜờỞởỠỡỢợ",
+    "pṔṕṖṗ",
+    "rŔŕŖŗŘřȐȑȒȓṘṙṚṛṜṝṞṟ",
+    "sŚśŜŝŞşŠšȘșṠṡṢṣṤṥṦṧṨṩ",
+    "tŢţŤťȚțṪṫṬṭṮṯṰṱẗ",
+    "uÙÚÛÜùúûüŨũŪūŬŭŮůŰűŲųƯưǓǔǕǖǗǘǙǚǛǜȔȕȖȗṲṳṴṵṶṷṸṹṺṻỤụỦủỨứỪừỬửỮữỰự",
+    "vṼṽṾṿ",
+    "wŴŵẀẁẂẃẄẅẆẇẈẉẘ",
+    "xẊẋẌẍ",
+    "yÝýÿŶŷŸȲȳẎẏẙỲỳỴỵỶỷỸỹ",
+    "zŹźŻżŽžẐẑẒẓẔẕ",
+]
+
+/// The first name in small letters, without accents. Empty if nothing is left of it.
+pub fn suggest_name(full_name: str) -> str {
+    let name = ""
+    let words = std.text.words_views(full_name)
+    if words.is_empty() { return name }
+    for c in words[0].chars() {
+        if name.len() == 32 { break }
+        if c < 128 {
+            let b = std.text.ascii_lower(c.to_u8())
+            if b >= 'a' && b <= 'z' { std.text.push_scalar(mut name, b.to_u32()) }
+            continue
+        }
+        let letter = std.text.from_scalar(c)
+        for row in ACCENTED {
+            if row.contains(letter) {
+                std.text.push_scalar(mut name, row.byte(0).to_u32())
+                break
+            }
+        }
+    }
+    name
+}

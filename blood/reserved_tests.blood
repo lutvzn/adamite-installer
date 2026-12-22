@@ -1,0 +1,5 @@
+namespace adamite.user
+
+test "the reserved names are the Rust ones" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("../data/reserved-names")? == RESERVED }
+}

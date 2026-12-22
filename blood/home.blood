@@ -1,0 +1,103 @@
+/// A separate home volume inspected before applying the partition plan. It stays unmounted while bootc runs.
+/// Afterwards it's mounted for account setup, and saved in fstab. From ../src/install.rs.
+namespace adamite.home
+
+pub struct Home { partition: str, uuid: str, filesystem: str, subvolume: Option<u64> }
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+pub fn check(disk: adamite.disk.Disk, part: adamite.disk.Part, user: adamite.user.User, at: str) -> Home
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { adamite.run.Problem } {
+    let partition = disk.partition(part.number)
+    let home = Home { uuid: identity(partition)?, partition, filesystem: part.fstype.clone(), subvolume: .None }
+    let options = if part.fstype == "ext4" {
+        "ro,noload,nosuid,nodev,noexec"
+    } else if part.fstype == "btrfs" {
+        "ro,rescue=nologreplay,nosuid,nodev,noexec"
+    } else {
+        fail problem("Choose an existing ext4 or Btrfs partition for /home.")
+    }
+    home.mount_at(at, options)?
+    let checked = try {
+        check_folder(at, user)?
+        if part.fstype == "btrfs" {
+            let devices = adamite.run.output("btrfs", ["filesystem", "show", "--raw", at.clone()])?
+            if !devices.ok || !adamite.recovery.on_one_device(devices.stdout) { fail problem("A Btrfs /home must be on a single device.") }
+            let id = adamite.run.output("btrfs", ["inspect-internal", "rootid", at.clone()])?
+            let number = std.num.parse_u64(id.stdout.trim()) ?? 0
+            if !id.ok || number == 0 { fail problem("Couldn't identify the Btrfs home subvolume.") }
+            home.subvolume = .Some(number)
+        }
+    }
+    adamite.run.command("umount", [at.clone()], .None)?
+    checked?
+    home
+}
+
+/// The filesystem's UUID, if no other device has the same.
+priv fn identity(partition: str) -> str needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let out = adamite.run.output("blkid", ["-c", "/dev/null", "-s", "UUID", "-o", "value", partition.clone()])?
+    let uuid = out.stdout.trim()
+    if !out.ok || adamite.firmware.canonical_uuid(uuid).is_none() { fail problem("The /home partition doesn't have a usable filesystem UUID.") }
+    let same = adamite.run.output("blkid", ["-c", "/dev/null", "-t", "UUID=$uuid", "-o", "device"])?
+    let devices = same.stdout.trim().lines()
+    let selected = std.sys.Fs.resolve(partition) ?? ""
+    let found = if devices.len() == 1 { std.sys.Fs.resolve(devices[0].trim()) ?? "" } else { "" }
+    if !same.ok || selected.is_empty() || found != selected {
+        fail problem("More than one device has the /home filesystem UUID, or the partition moved.")
+    }
+    uuid
+}
+
+priv fn Home.mount_at(h: Home, at: str, options: str) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    adamite.run.command("mount", ["-t", h.filesystem.clone(), "-o", options.clone(), h.partition.clone(), at.clone()], .None) catch {
+        adamite.run.Problem { .. } => fail problem("Couldn't mount the selected /home partition.")
+    }
+}
+
+pub fn Home.mount(h: Home, root: str, user: adamite.user.User)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { adamite.run.Problem } {
+    if identity(h.partition)? != h.uuid { fail problem("The /home partition changed. Choose it again.") }
+    let at = "$root/var/home"
+    adamite.parts.make_dir(at)?
+    let .Ok(meta) = try std.sys.Fs.lstat(at) else { fail problem("The new system's /var/home isn't a directory.") }
+    if !(meta.kind is .Dir) { fail problem("The new system's /var/home isn't a directory.") }
+    let volume = if h.subvolume is .Some(id) { "subvolid=$id" } else { "" }
+    h.mount_at(at, if volume.is_empty() { "rw,nosuid,nodev,noexec" } else { "rw,nosuid,nodev,noexec,$volume" })?
+    check_folder(at, user)?
+    let fstab = "$root/etc/fstab"
+    let contents = try { std.sys.Fs.read_text(fstab)? } catch {
+        std.sys.IoError { kind, .. } => if kind == .NotFound { "" } else { fail problem("/etc/fstab: it couldn't be read") }
+        std.Malformed { .. } => fail problem("/etc/fstab: it isn't text")
+    }
+    let options = if volume.is_empty() { "defaults" } else { volume }
+    let pass = if h.filesystem == "ext4" { "2" } else { "0" }
+    let new = add_mount(contents, "UUID=${h.uuid} /var/home ${h.filesystem} $options 0 $pass\n")?
+    std.sys.write_text(fstab, new) catch { std.sys.IoError { .. } => fail problem("/etc/fstab: it couldn't be written") }
+}
+
+/// The user's folder has to be there already, and belong to them.
+priv fn check_folder(root: str, user: adamite.user.User) needs { std.sys.Fs, std.os.Libc } fails { adamite.run.Problem } {
+    let owner: Option<(u32, u32)> = try {
+        let fd = std.sys.Fs.open("$root/${user.name}", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = fd.fstat()?
+        if !(std.sys.stat_meta(raw).kind is .Dir) { fail problem("") }
+        (std.sys.stat_uid(raw), std.sys.stat_gid(raw))
+    }
+    let .Some(ids) = owner else {
+        fail problem("This partition doesn't contain an existing home folder for ${user.name}. Choose the correct partition and use the existing username.")
+    }
+    if ids.0 != user.uid || ids.1 != user.gid {
+        fail problem("The existing home for ${user.name} uses user ID ${ids.0} and group ID ${ids.1}. Enter the same IDs on the user page to keep its ownership.")
+    }
+}
+
+pub fn add_mount(fstab: str, line: str) -> str fails { adamite.run.Problem } {
+    for old in fstab.lines() {
+        let f = std.text.words_views(old)
+        if f.len() < 2 || f[0].starts_with("#") { continue }
+        if f[1] == "/home" || f[1] == "/var/home" { fail problem("The new system already has a /home mount in /etc/fstab.") }
+    }
+    if fstab.is_empty() || fstab.ends_with("\n") { "$fstab$line" } else { "$fstab\n$line" }
+}

@@ -1,0 +1,118 @@
+/// The colors and small pieces that the pages in view.blood are made of.
+namespace adamite.look
+
+/// Everything a piece needs to draw itself.
+@derive(Copy)
+pub struct Look {
+    /// How much bigger than on a screen of 1000 by 760 it all is.
+    pub k: f32
+    /// The width inside the page.
+    pub width: f32
+}
+
+/// The text's size, 13 points as in style.css.
+pub const SIZE: f32 = 17.0
+pub const BACKGROUND: u32 = 0x121716ff
+pub const TEXT: u32 = 0xdde4e2ff
+pub const DIM: u32 = 0x8c9290ff
+pub const CARD: u32 = 0x1e2524ff
+pub const ACCENT: u32 = 0x40e0d0ff
+pub const DANGER: u32 = 0x9f2b2bff
+pub const WHITE: u32 = 0xffffffff
+/// Blood's colors blend as light, where Rune's blend as numbers. So these have what Rune's come out as, on a card.
+pub const CHOSEN: u32 = 0x27544fff
+pub const BUTTON: u32 = 0x2c3231ff
+pub const LINE: u32 = 0x2e3433ff
+pub const HELD: u32 = 0xc14f4dff
+pub const NONE: u32 = 0
+
+pub fn color(rgba: u32) -> ui.Color { ui.Color.from_rgb(rgba >> 8, (rgba & 255).to_f32() / 255.0) }
+
+pub fn some(rgba: u32) -> Option<ui.Color> { if rgba & 255 == 0 { .None } else { .Some(color(rgba)) } }
+
+/// Text of this size and color.
+pub fn ink<M>(mut v: ui.View<M>, l: Look, size: f32, face: u8, rgba: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size * l.k, face), color: some(rgba) })
+}
+
+/// Text that takes the whole width and breaks its lines.
+pub fn words<M>(mut v: ui.View<M>, l: Look, key: str, text: str, size: f32, face: u8, rgba: u32) {
+    let st = ink(mut v, l, size, face, rgba)
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+/// Text as wide as it is.
+pub fn short<M>(mut v: ui.View<M>, l: Look, key: str, text: str, size: f32, face: u8, rgba: u32) {
+    let st = ink(mut v, l, size, face, rgba)
+    v.text(key, text, st)
+}
+
+/// Every line of it on its own, because one text is one paragraph.
+pub fn lines<M>(mut v: ui.View<M>, l: Look, key: str, text: str, size: f32, face: u8, rgba: u32) {
+    v.col(key, ui.Box {}) { mut v =>
+        let i: u64 = 0
+        for line in text.lines() {
+            words(mut v, l, "l$i", if line.is_empty() { " " } else { line }, size, face, rgba)
+            i += 1
+        }
+    }
+}
+
+pub fn plain<M>(mut v: ui.View<M>, l: Look, key: str, text: str) { lines(mut v, l, key, text, SIZE, ui.FACE_REGULAR, TEXT) }
+pub fn dim<M>(mut v: ui.View<M>, l: Look, key: str, text: str) { words(mut v, l, key, text, SIZE, ui.FACE_REGULAR, DIM) }
+pub fn heading<M>(mut v: ui.View<M>, l: Look, key: str, text: str) { words(mut v, l, key, text, SIZE, ui.FACE_BOLD, TEXT) }
+
+/// A filled box with round corners.
+pub fn filled<M>(mut v: ui.View<M>, l: Look, rgba: u32, radius: f32, x: f32, y: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: some(rgba), radius: radius * l.k, pad: ui.Insets.xy(x * l.k, y * l.k) })
+}
+
+/// The same, with the white ring if it has the focus. Where that is has to be clear from a sofa.
+pub fn ringed<M>(mut v: ui.View<M>, l: Look, rgba: u32, radius: f32, x: f32, y: f32, ring: bool, opacity: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: some(rgba), radius: radius * l.k, pad: ui.Insets.xy(x * l.k, y * l.k), opacity
+        border_w: if ring { 3.0 * l.k } else { 0.0 }, border: if ring { some(WHITE) } else { .None }
+    })
+}
+
+pub fn warning<M>(mut v: ui.View<M>, l: Look, key: str, text: str) {
+    let st = filled(mut v, l, 0x4a3a12ff, 12.0, 14.0, 10.0)
+    v.col(key, ui.Box { style: st }) { mut v => lines(mut v, l, "words", text, SIZE, ui.FACE_REGULAR, 0xffe9b0ff) }
+}
+
+/// One of the pictures in icons.blood. `turns` lets its round parts go around.
+pub fn icon<M>(mut v: ui.View<M>, l: Look, key: str, name: str, size: f32, rgba: u32, turns: bool) {
+    let s = size * l.k / 24.0
+    let pieces = adamite.icons.pieces(name)
+    let drift: ui.canvas.Drift = if turns { .Spin { rad_per_s: 6.2831855 } } else { .Still }
+    let pen = ui.canvas.StrokeStyle { width: 2.0 * s, ink: color(rgba), caps: 3u32, drift }
+    v.canvas_static(key, ui.Size { w: 24.0 * s, h: 24.0 * s }) { mut c =>
+        for p in pieces {
+            match p {
+                .Line(a, b, x, y) => c.line(ui.canvas.Pt.new(a * s, b * s), ui.canvas.Pt.new(x * s, y * s), pen)
+                .Curve(a, b, m, n, x, y) => {
+                    c.quad_bezier(ui.canvas.Pt.new(a * s, b * s), ui.canvas.Pt.new(m * s, n * s), ui.canvas.Pt.new(x * s, y * s), pen)
+                }
+                .Arc(x, y, r, from, to) => c.arc(ui.canvas.Pt.new(x * s, y * s), r * s, from, to, pen)
+            }
+        }
+    }
+}
+
+/// Pieces next to each other, in pixels.
+pub fn bar<M>(mut v: ui.View<M>, l: Look, key: str, pieces: Vec<adamite.model.Segment>, radius: f32) {
+    let st = v.style(ui.Style { radius: radius * l.k, clip_children: true })
+    v.row(key, ui.Box { h: .Fixed { pt: 44.0 * l.k }, style: st }) { mut v =>
+        let end: f32 = 0.0
+        for i in 0..pieces.len() {
+            let p = pieces[i]
+            let start = p.start.to_f32() * l.k + 1.0
+            let wide = p.size.to_f32() * l.k - 2.0
+            v.spacer("gap$i", .Fixed { pt: start - end }, .Fill)
+            let piece = ringed(mut v, l, p.color, 0.0, 0.0, 0.0, p.chosen, 1.0)
+            let w = if wide > 0.0 { wide } else { 0.0 }
+            v.rect("piece$i", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: piece })
+            end = start + w
+        }
+    }
+}

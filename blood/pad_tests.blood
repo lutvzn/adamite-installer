@@ -1,0 +1,27 @@
+/// The tests of ../src/pad.rs.
+namespace adamite.pad
+
+// As the kernel lists them for an Xbox 360 controller, which the ROG Ally's also says it is.
+const XBOX: str = "7cdb000000000000 0 0 0 0"
+
+test "buttons, triggers and stick" {
+    let .Some(p) = Pad.new(XBOX, "3003f", "045e\n") else { assert false; return }
+    let pad = p.clone()
+    pad.range = [Range { low: -32768, high: 32767 }, Range { low: -32768, high: 32767 }]
+    let pressed: Vec<Button> = []
+    let events: Vec<(u16, u16, i32)> = [
+        (AXIS, 0x11, -1), (AXIS, 0x11, 0), (AXIS, 2, 255), (AXIS, 2, 90), (AXIS, 2, 0), (KEY, SOUTH, 1), (KEY, SOUTH, 0),
+        (KEY, 0x134, 1), (AXIS, 0, 12000), (AXIS, 0, 30000), (AXIS, 0, 20000), (AXIS, 0, 0),
+    ]
+    for e in events { if pad.press(e.0, e.1, e.2) is .Some(b) { pressed.push(b) } }
+    assert pressed == [.Up, .Released, .Lt, .Released, .A, .Released, .Y, .Right, .Released]
+}
+
+test "Sony and keyboards" {
+    let .Some(p) = Pad.new("7fdb000000000000 0 0 0 0", "3003f", "054c\n") else { assert false; return }
+    let sony = p.clone()
+    assert sony.press(KEY, 0x133, 1) == Option<Button>.Some(.Y) && sony.press(KEY, 0x134, 1) == Option<Button>.Some(.X)
+    let keyboard = "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe"
+    assert Pad.new(keyboard, "0", "0001").is_none()
+    assert has(keyboard, 30) && has(keyboard, 57) && !has(XBOX, 30)
+}

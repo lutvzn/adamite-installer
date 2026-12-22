@@ -1,0 +1,50 @@
+namespace adamite.window
+
+fn app() -> App {
+    let us = adamite.lists.Group { item: adamite.lists.Item { id: "us", name: "US" }, items: [adamite.lists.Item { id: "", name: "Standard" }] }
+    App.new(adamite.model.Model.new([us.clone()], [us.clone()]))
+}
+
+fn type_text(mut a: App, field: adamite.model.Field, text: str, at: u64) {
+    a.on(.Field(field, ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: at, caret: at }, text: text.clone() }))
+}
+
+test "a password shows dots, and is changed where its dots are" {
+    let a = app()
+    a.model.page = .User
+    a.model.focus = .Field(.Password)
+    let typed: Vec<str> = ["a", "é", "c"]
+    for t in typed {
+        let at = a.dots[2].selection.caret
+        type_text(mut a, .Password, t, at)
+    }
+    assert a.model.text(.Password) == "aéc" && a.dots[2].value == "•••"
+    // After the second dot, which is another number of bytes in the password.
+    type_text(mut a, .Password, "b", 6)
+    assert a.model.text(.Password) == "aébc" && a.dots[2].value == "••••" && a.dots[2].selection.caret == 9
+}
+
+test "Enter can't start without a computer that says when it's let go" {
+    let a = app()
+    a.model.page = .Confirm
+    a.model.focus = .Start
+    a.on(.Key(.Enter, false))
+    assert !a.model.holding
+    a.on(.KeyUp)
+    a.on(.Key(.Enter, true))
+    assert !a.model.holding
+    a.on(.Key(.Enter, false))
+    assert a.model.holding
+    a.on(.KeyUp)
+    assert !a.model.holding
+}
+
+test "pulling a list doesn't choose from it" {
+    let a = app()
+    a.model.page = .Keyboard
+    a.on(.Pan { scroll: 1, dy: 30.0 })
+    a.on(.Row(.Variant, 0))
+    assert a.model.focus == .Next
+    a.on(.Row(.Layout, 0))
+    assert a.model.focus == .List(.Variant)
+}

@@ -14,6 +14,7 @@ APPS = {
     "GTK": "/t/gtk/release/adamite-installer-gtk",
     "Rune": "/t/rune/release/adamite-installer",
     "Qt": "/t/qt/release/adamite-installer-qt",
+    "Blood": "/t/blood/adamite-installer-blood",
 }
 ROUNDS = int(os.environ.get("ROUNDS", 10))
 HZ = int(os.environ.get("HZ", 120))  # At most 1000: Cage waits whole milliseconds between pictures.
@@ -156,7 +157,7 @@ def visit(app):
     cage, pid, _ = start(app)
     press("Return")
     time.sleep(1)
-    press(*(["Back"] * (2 if app == "Rune" else 3)))
+    press(*(["Back"] * (2 if app in ("Rune", "Blood") else 3)))
     rates = []
     for i in range(6):
         moving = pictures(press("space"))
@@ -179,6 +180,8 @@ def visit(app):
     wtype("secret")
     press("Return", "Return")
     picture(f"{app}-confirm")
+    if app == "Blood":  # It has a button to close it, before the first one.
+        press("Back")
     press("Back", "Back", "space", "Tab")  # Without encryption, which pretend.sh can't do either.
     picture(f"{app}-start")
     wtype("-P", "Return", "-s", "2600", "-p", "Return")

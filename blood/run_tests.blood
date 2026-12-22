@@ -1,0 +1,13 @@
+namespace adamite.run
+
+test "runs programs, with input and without" {
+    provide { std.sys.Host } {
+        let said = output("sh", ["-c", "echo out; echo err >&2; echo $$LC_ALL; exit 3"])?
+        assert !said.ok && said.code == Option<u8>.Some(3)
+        assert said.stdout == "out\nC.UTF-8\n" && said.stderr == "err\n"
+        assert output_with("cat", [], "a pass phrase")?.stdout == "a pass phrase"
+        // Its status counts even if it never reads.
+        assert output_with("false", [], std.text.repeat("x", 1000000))?.code == Option<u8>.Some(1)
+        assert !output("adamite-no-such-program", [])?.ok
+    }
+}

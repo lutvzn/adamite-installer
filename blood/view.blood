@@ -1,0 +1,701 @@
+/// The pages. A port of the views in ../src/main.rs.
+namespace adamite.view
+
+/// What a draw tells the loop, as the numbers of IDs: what should have the keyboard, what the model's focus is
+/// on, and what scrolls around that.
+pub struct Marks { pub keyboard: std.sync.Atomic<u64>, pub focused: std.sync.Atomic<u64>, pub around: std.sync.Atomic<u64> }
+
+/// What every part gets.
+priv struct On { look: adamite.look.Look, page: ui.Id }
+
+const SIZE: f32 = 17.0
+
+priv fn px(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+/// Inside something that has the model's focus.
+priv fn here(v: ui.View<adamite.window.Msg>, m: Marks, on: On) {
+    m.focused.store(v.scope_id().bits, .Relaxed)
+    m.around.store(on.page.bits, .Relaxed)
+}
+
+pub fn draw(a: adamite.window.App, marks: Marks, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let width = v.width()
+    let height = v.height()
+    // Scale the menu to the window, leaving the page scrollable on short screens.
+    // Opening the keyboard gives the menu less room without shrinking its text or controls.
+    let k = ui.engine.clamp(std.num.min<f32>(width / 1000.0, height / 760.0), 2.0)
+    if k < 0.8 { k = 0.8 }
+    let keyboard = if m.keys_open { (height * 200.0 / 540.0).round() } else { 0.0 }
+    let room = height - keyboard
+    let inset = std.num.min<f32>(18.0 * k, std.num.min<f32>(width, room) / 8.0)
+    let menu_w = std.num.min<f32>(width - 2.0 * inset, 900.0 * k)
+    let menu_h = std.num.min<f32>(room - 2.0 * inset, (if m.page == .Welcome { 510.0 } else { 720.0 }) * k)
+    let l = adamite.look.Look { k, width: menu_w - 36.0 * k }
+    let back = v.style(ui.Style { bg: adamite.look.some(adamite.look.BACKGROUND), clip_children: true, snap_children: true })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+        v.col("screen", ui.Box { w: .Fill, h: px(room), align: .Center, justify: .Center }) { mut v =>
+            v.col("menu", ui.Box { w: px(menu_w), h: px(menu_h), gap: 14.0 * k }) { mut v =>
+                header(a, l, mut v)
+                v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 12.0 * k, pad: ui.Insets.xy(18.0 * k, 8.0 * k) }) { mut v =>
+                    let on = On { look: l, page: v.scope_id() }
+                    let about = m.page.about()
+                    if !about.is_empty() { adamite.look.plain(mut v, l, "about", about) }
+                    page(a, marks, on, mut v)
+                }
+            }
+        }
+        if a.slid > 0.0 {
+            // Slides over the menu, which has already made room.
+            let tall = (height * 200.0 / 540.0).round()
+            v.col("slot", ui.Box { h: .Fill, pad: ui.Insets { top: height - tall * a.slid, left: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                touch_keyboard(a, l, width, tall, mut v)
+            }
+        }
+        if m.shows(.Close) {
+            v.row("corner", ui.Box { justify: .End, pad: ui.Insets.all(12.0 * k) }) { mut v => close_button(a, l, mut v) }
+        }
+        if m.closing { question(a, marks, l, height, mut v) } else { sink(m, marks, mut v) }
+    }
+}
+
+/// Has the keyboard whenever no text field does.
+priv fn sink(m: adamite.model.Model, marks: Marks, mut v: ui.View<adamite.window.Msg>) {
+    v.stack("sink", ui.Box { w: px(1.0), h: px(1.0) }) { mut _v => }
+    if !(m.focus is .Field(_)) { marks.keyboard.store(v.scope_id().child("sink").bits, .Relaxed) }
+    v.on_input { move e => adamite.window.keyboard(e, false) }
+}
+
+priv fn close_button(a: adamite.window.App, l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let st = adamite.look.ringed(mut v, l, adamite.look.BUTTON, 23.0, 0.0, 0.0, m.ring && m.focus == .Close, if m.can(.Close) { 1.0 } else { 0.4 })
+    v.row("close", ui.Box { w: px(46.0 * l.k), h: px(46.0 * l.k), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.Press(.Close))
+        adamite.look.icon(mut v, l, "x", "close", 22.0, adamite.look.TEXT, false)
+    }
+}
+
+/// Asks whether to close, over everything else.
+priv fn question(a: adamite.window.App, marks: Marks, l: adamite.look.Look, height: f32, mut v: ui.View<adamite.window.Msg>) {
+    let shade = v.style(ui.Style { bg: adamite.look.some(0x000000b0), overlay: true, blocks_input: true })
+    v.col("question", ui.Box { w: .Fill, h: px(height), align: .Center, justify: .Center, style: shade }) { mut v =>
+        // Inside, because what's behind this can't have the keyboard.
+        sink(a.model, marks, mut v)
+        let card = adamite.look.filled(mut v, l, adamite.look.CARD, 18.0, 24.0, 22.0)
+        v.col("card", ui.Box { w: px(std.num.min<f32>(l.width, 480.0 * l.k)), h: .Hug, gap: 14.0 * l.k, style: card }) { mut v =>
+            adamite.look.words(mut v, l, "title", "Close the installer?", 22.0, ui.FACE_BOLD, adamite.look.TEXT)
+            adamite.look.plain(mut v, l, "words", a.model.closing_words())
+            v.row("buttons", ui.Box { justify: .End, gap: 12.0 * l.k }) { mut v =>
+                pressable(a, l, mut v, "stay", .StayOpen, "Cancel", adamite.look.BUTTON, .Hug, 120.0, 46.0, if a.model.has_pad { "B" } else { "" })
+                pressable(a, l, mut v, "now", .CloseNow, "Close", adamite.look.DANGER, .Hug, 120.0, 46.0, "")
+            }
+        }
+    }
+}
+
+priv fn header(a: adamite.window.App, l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let typing = m.keys_open
+    v.col("header", ui.Box { align: .Center, gap: 8.0 * l.k }) { mut v =>
+        adamite.look.short(mut v, l, "title", adamite.words.operation_title(m.page, m.recovers()), 24.0, ui.FACE_BOLD, adamite.look.TEXT)
+        let progress = m.progress()
+        if !progress.is_empty() { adamite.look.short(mut v, l, "progress", progress, SIZE, ui.FACE_REGULAR, adamite.look.DIM) }
+        if m.shows(.Back) || m.shows(.Keyboard) || m.shows(.Next) {
+            v.row("buttons", ui.Box { w: .Hug, gap: 12.0 * l.k }) { mut v =>
+                bar_button(a, l, mut v, .Back, "Back", adamite.look.BUTTON, if typing { "" } else { "B" })
+                bar_button(a, l, mut v, .Keyboard, "Keyboard", if typing { adamite.look.CHOSEN } else { adamite.look.BUTTON }, if typing { "B" } else { "" })
+                bar_button(a, l, mut v, .Next, "Next", adamite.look.ACCENT, "menu")
+            }
+        }
+    }
+}
+
+/// One of the bar's buttons, with a picture of the controller's button that presses it.
+priv fn bar_button(a: adamite.window.App, l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>, id: adamite.model.Id, label: str, fill: u32, badge: str) {
+    if a.model.shows(id) { pressable(a, l, mut v, label, id, label, fill, .Hug, 132.0, 46.0, if a.model.has_pad { badge } else { "" }) }
+}
+
+/// Every button but the last one.
+priv fn pressable(
+    a: adamite.window.App, l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>, key: str, id: adamite.model.Id, label: str, fill: u32,
+    w: ui.Sizing, min_w: f32, h: f32, badge: str,
+) {
+    let m = a.model
+    let can = m.can(id)
+    let color = if fill == adamite.look.ACCENT { adamite.look.BACKGROUND } else { adamite.look.TEXT }
+    let st = adamite.look.ringed(mut v, l, fill, 14.0, 18.0, 6.0, m.ring && m.focus == id, if can { 1.0 } else { 0.4 })
+    let box = ui.Box { w, min_w: min_w * l.k, h: .Hug, min_h: h * l.k, align: .Center, justify: .Center, gap: 10.0 * l.k, style: st }
+    v.row(key, box) { mut v =>
+        if can { v.on_click(.Press(id)) }
+        adamite.look.short(mut v, l, "label", label, SIZE, ui.FACE_BOLD, color)
+        if !badge.is_empty() { circle(l, mut v, badge, color) }
+    }
+}
+
+priv fn circle(l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>, name: str, color: u32) {
+    let st = v.style(ui.Style { radius: 12.0 * l.k, border_w: 2.0 * l.k, border: adamite.look.some(color) })
+    v.row("badge", ui.Box { w: px(24.0 * l.k), h: px(24.0 * l.k), align: .Center, justify: .Center, style: st }) { mut v =>
+        if name == "menu" { adamite.look.icon(mut v, l, "menu", "menu", 14.0, color, false) } else {
+            adamite.look.short(mut v, l, "name", name, 13.0, ui.FACE_BOLD, color)
+        }
+    }
+}
+
+/// A button inside a page.
+priv fn button(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, id: adamite.model.Id, label: str, fill: u32, w: ui.Sizing) {
+    let key = "$id"
+    pressable(a, on.look, mut v, key, id, label, fill, w, 46.0, 46.0, "")
+    if a.model.focus == id {
+        marks.focused.store(v.scope_id().child(key).bits, .Relaxed)
+        marks.around.store(on.page.bits, .Relaxed)
+    }
+}
+
+priv fn check(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, id: adamite.model.Id, label: str, checked: bool) {
+    let m = a.model
+    if !m.shows(id) { return }
+    let l = on.look
+    let can = m.can(id)
+    let st = adamite.look.ringed(mut v, l, 0, 10.0, 8.0, 6.0, m.ring && m.focus == id, if can { 1.0 } else { 0.4 })
+    v.row("$id", ui.Box { min_h: 46.0 * l.k, align: .Center, gap: 12.0 * l.k, style: st }) { mut v =>
+        if can { v.on_click(.Press(id)) }
+        if m.focus == id { here(v, marks, on) }
+        let box = v.style(ui.Style {
+            radius: 7.0 * l.k, bg: adamite.look.some(if checked { adamite.look.ACCENT } else { 0 })
+            border_w: if checked { 0.0 } else { 2.0 * l.k }, border: adamite.look.some(adamite.look.DIM)
+        })
+        v.row("box", ui.Box { w: px(24.0 * l.k), h: px(24.0 * l.k), align: .Center, justify: .Center, style: box }) { mut v =>
+            if checked { adamite.look.icon(mut v, l, "tick", "check", 18.0, adamite.look.BACKGROUND, false) }
+        }
+        adamite.look.words(mut v, l, "label", label, SIZE, ui.FACE_REGULAR, adamite.look.TEXT)
+    }
+}
+
+priv fn field(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, f: adamite.model.Field) {
+    let l = on.look
+    let i = f.index()
+    let focused = a.model.focus == .Field(f)
+    let empty = a.fields[i].value.is_empty()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(SIZE * l.k, ui.FACE_REGULAR), radius: 10.0 * l.k, bg: adamite.look.some(adamite.look.BUTTON)
+        color: adamite.look.some(if empty { adamite.look.DIM } else { adamite.look.TEXT }), caret_ink: adamite.look.some(adamite.look.ACCENT)
+        border_w: if focused { 3.0 * l.k } else { 0.0 }, border: adamite.look.some(adamite.look.WHITE), pad: ui.Insets.xy(12.0 * l.k, 11.0 * l.k)
+    })
+    let spec = ui.FieldSpec { h: px(46.0 * l.k), style: st }
+    let key = f.label()
+    if a.hides(f) {
+        v.text_field(key, key, a.dots[i], spec) { move change => .Field(f, change.clone()) }
+    } else {
+        v.text_field(key, key, a.fields[i], spec) { move change => .Field(f, change.clone()) }
+    }
+    v.on_input { move e => adamite.window.keyboard(e, true) }
+    if focused {
+        let id = v.scope_id().child(key).bits
+        marks.keyboard.store(id, .Relaxed)
+        marks.focused.store(id, .Relaxed)
+        marks.around.store(on.page.bits, .Relaxed)
+    }
+}
+
+/// A list, which scrolls unless it's `whole`.
+priv fn list(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, which: adamite.model.List, whole: bool) {
+    let l = on.look
+    if whole {
+        v.col("$which", ui.Box {}) { mut v => rows(a, marks, on, mut v, which, on.page) }
+        return
+    }
+    let st = v.style(ui.Style { bg: adamite.look.some(adamite.look.CARD), radius: 14.0 * l.k, clip_children: true })
+    // At least a few rows, and the page scrolls if there's no room for them.
+    v.scroll("$which", ui.Box { h: .Fill, min_h: 170.0 * l.k, style: st }) { mut v =>
+        let id = v.scope_id()
+        rows(a, marks, On { look: l, page: id }, mut v, which, id)
+    }
+}
+
+// shortcut: draws all rows, also those out of sight, make it draw a window of them if there are ever thousands
+priv fn rows(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, which: adamite.model.List, scroll: ui.Id) {
+    let m = a.model
+    let l = on.look
+    let focused = m.focus == .List(which)
+    let chosen = m.chosen(which)
+    for i in 0..m.len(which) {
+        let line = m.line(which, i)
+        let tall = !line.about.is_empty()
+        let fill = if chosen == Option<u64>.Some(i) { adamite.look.CHOSEN } else { 0 }
+        let st = adamite.look.ringed(mut v, l, fill, 10.0, 14.0, if tall { 12.0 } else { 4.0 }, m.ring && focused && m.at(which) == i, 1.0)
+        v.row_ix(i, ui.Box { min_h: 48.0 * l.k, align: .Center, gap: 14.0 * l.k, style: st }) { mut v =>
+            // One press is a choice, and pulling scrolls. Blood gives a finger or the mouse nothing for that.
+            v.on_drag { d => match d.kind {
+                .Start => .None
+                .Move => .Some(.Pan { scroll: scroll.bits, dy: d.dy })
+                .End => .Some(.Row(which, i))
+                .Cancel => .None
+            } }
+            if focused && m.at(which) == i { here(v, marks, on) }
+            if line.color != 0 {
+                let dot = adamite.look.filled(mut v, l, line.color, 4.0, 0.0, 0.0)
+                v.rect("color", ui.Box { w: px(14.0 * l.k), h: px(14.0 * l.k), style: dot })
+            }
+            if line.signal is .Some(n) { adamite.look.icon(mut v, l, "signal", "wifi-$n", 24.0, adamite.look.TEXT, false) }
+            if tall { two(l, mut v, line.title, line.about, 1.0) } else {
+                adamite.look.words(mut v, l, "title", line.title, SIZE, ui.FACE_REGULAR, adamite.look.TEXT)
+            }
+            if line.secured { adamite.look.icon(mut v, l, "lock", "lock", 18.0, adamite.look.DIM, false) }
+            if line.connected { adamite.look.icon(mut v, l, "connected", "check", 20.0, adamite.look.ACCENT, false) }
+        }
+    }
+}
+
+/// Two lines that take the room in the middle of a row.
+priv fn two(l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>, title: str, about: str, opacity: f32) {
+    let st = v.style(ui.Style { opacity })
+    v.col("two", ui.Box { gap: 2.0 * l.k, style: st }) { mut v =>
+        adamite.look.heading(mut v, l, "title", title)
+        if !about.is_empty() { adamite.look.dim(mut v, l, "about", about) }
+    }
+}
+
+/// How much of the slider's width is on both sides of the middle of its handle.
+const HANDLE: f32 = 14.0
+
+priv fn slider(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, which: adamite.model.Slider) {
+    let m = a.model
+    let l = on.look
+    let at = m.handle(which).to_f32()
+    let right = m.fills_right(which)
+    let id: adamite.model.Id = .Slider(which)
+    let st = adamite.look.ringed(mut v, l, 0, 14.0, 0.0, 0.0, m.ring && m.focus == id, 1.0)
+    let cols: Vec<ui.GridTrack> = [.Fr { n: at + 0.0001 }, .Fixed { pt: 2.0 * HANDLE * l.k }, .Fr { n: 1.0001 - at }]
+    v.grid("$which", ui.Box { h: px(46.0 * l.k), align: .Center, style: st }, cols.view_of()) { mut v =>
+        if m.focus == id { here(v, marks, on) }
+        let one = adamite.look.filled(mut v, l, if right { adamite.look.BUTTON } else { adamite.look.ACCENT }, 3.0, 0.0, 0.0)
+        let other = adamite.look.filled(mut v, l, if right { adamite.look.ACCENT } else { adamite.look.BUTTON }, 3.0, 0.0, 0.0)
+        let knob = adamite.look.filled(mut v, l, adamite.look.WHITE, HANDLE, 0.0, 0.0)
+        half(l, mut v, "before", one)
+        v.col("knob", ui.Box { h: px(46.0 * l.k), justify: .Center }) { mut v =>
+            v.rect("face", ui.Box { h: px(2.0 * HANDLE * l.k), style: knob })
+        }
+        half(l, mut v, "after", other)
+    }
+    v.on_input { move e =>
+        let edge = HANDLE * l.k
+        let place = ((e.x - edge) / (e.rect.w - 2.0 * edge)).to_f64()
+        match e.kind {
+            .Down { .. } => .Send(.Slide(which, place))
+            // The mouse also moves over it without pressing.
+            .Move => if a.sliding { .Send(.Slide(which, place)) } else { .Pass }
+            .Up { .. } => .Send(.SlideEnd)
+            .Cancel => .Send(.SlideEnd)
+            _ => .Pass
+        }
+    }
+}
+
+priv fn half(l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>, key: str, st: ui.StyleId) {
+    v.col(key, ui.Box { h: px(46.0 * l.k), justify: .Center }) { mut v => v.rect("line", ui.Box { h: px(6.0 * l.k), style: st }) }
+}
+
+priv fn page(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    match m.page {
+        .Welcome => welcome(a, on, mut v)
+        .Network => network(a, marks, on, mut v)
+        .Keyboard => lists(a, marks, on, mut v, .Layout, .Variant)
+        .TimeZone => lists(a, marks, on, mut v, .Region, .City)
+        .Disk => {
+            if m.has_no_disks() { adamite.look.plain(mut v, l, "none", adamite.words.NO_DISK) }
+            list(a, marks, on, mut v, .Disk, false)
+        }
+        .Space => {
+            if !m.space_note.is_empty() { adamite.look.dim(mut v, l, "note", m.space_note) }
+            if m.len(.Locked) > 0 {
+                adamite.look.words(mut v, l, "locked", "Encrypted partitions", SIZE, ui.FACE_BOLD, adamite.look.DIM)
+                list(a, marks, on, mut v, .Locked, true)
+            }
+            if m.chosen(.Locked).is_some() { ask(a, marks, on, mut v, m.unlock_label, .Some(.Unlock), .Unlock, "Unlock") }
+            list(a, marks, on, mut v, .Space, false)
+        }
+        .Partitions => parts(a, marks, on, mut v)
+        .Size => {
+            let pieces = m.room_bar()
+            for i in 0..pieces.len() {
+                pieces[i].start = pieces[i].start * (l.width / l.k).to_f64()
+                pieces[i].size = pieces[i].size * (l.width / l.k).to_f64()
+            }
+            adamite.look.bar(mut v, l, "bar", pieces, 0.0)
+            let labels = m.room_labels()
+            v.row("labels", ui.Box { justify: .SpaceBetween, gap: 18.0 * l.k }) { mut v =>
+                adamite.look.short(mut v, l, "left", labels.0, 20.0, ui.FACE_BOLD, adamite.look.TEXT)
+                adamite.look.short(mut v, l, "right", labels.1, 20.0, ui.FACE_BOLD, adamite.look.TEXT)
+            }
+            slider(a, marks, on, mut v, .Room)
+        }
+        .User => user(a, marks, on, mut v)
+        .Confirm => confirm(a, marks, on, mut v)
+        .Installing => installing(a, on, mut v)
+        .Done => v.col("done", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 24.0 * l.k }) { mut v =>
+            adamite.look.plain(mut v, l, "words", adamite.words.done_words(m.recovers()))
+            if !m.recovery.is_empty() {
+                let st = adamite.look.filled(mut v, l, adamite.look.CARD, 14.0, 16.0, 14.0)
+                v.col("key", ui.Box { gap: 8.0 * l.k, style: st }) { mut v =>
+                    adamite.look.heading(mut v, l, "title", "Your recovery key")
+                    adamite.look.words(mut v, l, "itself", m.recovery, 20.0, ui.FACE_MONO, adamite.look.TEXT)
+                    adamite.look.plain(mut v, l, "keep", adamite.words.KEEP_KEY)
+                }
+            }
+            export_controls(a, marks, on, mut v)
+            check(a, marks, on, mut v, .KeySaved, adamite.words.KEY_SAVED, m.key_saved)
+            pressable(a, l, mut v, "restart", .Restart, "Restart", adamite.look.ACCENT, .Hug, 260.0, 64.0, "")
+        }
+        .Failed => {
+            adamite.look.warning(mut v, l, "why", m.failure)
+            export_controls(a, marks, on, mut v)
+            v.row("choices", ui.Box { justify: .Center, gap: 12.0 * l.k }) { mut v =>
+                button(a, marks, on, mut v, .Again, "Try again", adamite.look.ACCENT, .Hug)
+                button(a, marks, on, mut v, .Change, "Change something", adamite.look.BUTTON, .Hug)
+                button(a, marks, on, mut v, .TurnOff, "Turn off", adamite.look.BUTTON, .Hug)
+            }
+            v.scroll("log", ui.Box { h: .Fill, min_h: 160.0 * l.k }) { mut v =>
+                adamite.look.lines(mut v, l, "text", m.log, 13.0, ui.FACE_MONO, adamite.look.TEXT)
+            }
+        }
+    }
+}
+
+priv fn lists(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, first: adamite.model.List, second: adamite.model.List) {
+    v.row("lists", ui.Box { h: .Fill, min_h: 170.0 * on.look.k, gap: 18.0 * on.look.k }) { mut v =>
+        v.col("first", ui.Box { h: .Fill }) { mut v => list(a, marks, on, mut v, first, false) }
+        v.col("second", ui.Box { h: .Fill }) { mut v => list(a, marks, on, mut v, second, false) }
+    }
+}
+
+/// Asks for a password, with a button next to it.
+priv fn ask(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, label: str, f: Option<adamite.model.Field>, id: adamite.model.Id, does: str) {
+    let l = on.look
+    let st = adamite.look.filled(mut v, l, adamite.look.CARD, 14.0, 16.0, 14.0)
+    v.col("ask", ui.Box { gap: 8.0 * l.k, style: st }) { mut v =>
+        adamite.look.heading(mut v, l, "label", label)
+        v.row("row", ui.Box { gap: 12.0 * l.k }) { mut v =>
+            if f is .Some(which) { field(a, marks, on, mut v, which) }
+            button(a, marks, on, mut v, id, does, adamite.look.ACCENT, .Hug)
+        }
+    }
+}
+
+priv fn welcome(a: adamite.window.App, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    if !a.wordmark.is_none() {
+        v.row("wordmark", ui.Box { justify: .Center }) { mut v => v.image("picture", ui.Size { w: WORDMARK_W * l.k, h: 78.0 * l.k }, a.wordmark) }
+    }
+    adamite.look.plain(mut v, l, "intro", adamite.words.INTRO)
+    let problems = m.problems()
+    for i in 0..problems.len() { adamite.look.warning(mut v, l, "problem$i", problems[i]) }
+    let there: Vec<bool> = [m.has_touch, m.has_pad, m.has_keyboard]
+    let controls = adamite.words.controls()
+    let st = adamite.look.filled(mut v, l, adamite.look.CARD, 14.0, 0.0, 0.0)
+    v.col("controls", ui.Box { style: st }) { mut v =>
+        for i in 0..controls.len() {
+            if i > 0 {
+                let line = adamite.look.filled(mut v, l, adamite.look.LINE, 0.0, 0.0, 0.0)
+                v.rect("line$i", ui.Box { h: px(l.k), style: line })
+            }
+            v.row("control$i", ui.Box { align: .Center, gap: 14.0 * l.k, pad: ui.Insets.xy(16.0 * l.k, 12.0 * l.k) }) { mut v =>
+                let tick = v.style(ui.Style {
+                    radius: 14.0 * l.k, bg: adamite.look.some(if there[i] { adamite.look.ACCENT } else { 0 })
+                    border_w: if there[i] { 0.0 } else { 2.0 * l.k }, border: adamite.look.some(adamite.look.BUTTON)
+                })
+                v.row("tick", ui.Box { w: px(28.0 * l.k), h: px(28.0 * l.k), align: .Center, justify: .Center, style: tick }) { mut v =>
+                    if there[i] { adamite.look.icon(mut v, l, "check", "check", 18.0, adamite.look.BACKGROUND, false) }
+                }
+                // What isn't there is faint. Reading that takes more than color.
+                two(l, mut v, controls[i].0, controls[i].1, if there[i] { 1.0 } else { 0.6 })
+                if !there[i] { adamite.look.short(mut v, l, "missing", "Not connected", SIZE, ui.FACE_REGULAR, adamite.look.DIM) }
+            }
+        }
+    }
+}
+
+priv fn network(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    let state = m.network()
+    let online = state.0 == .Online
+    let color = if online { adamite.look.ACCENT } else if state.0 == .Offline { adamite.look.DIM } else { adamite.look.TEXT }
+    let picture = match state.0 { .Online => "online", .Offline => "online", .Joining => "restart", .Warning => "warning" }
+    let st = adamite.look.filled(mut v, l, adamite.look.CARD, 14.0, 16.0, 14.0)
+    v.row("status", ui.Box { align: .Center, gap: 14.0 * l.k, style: st }) { mut v =>
+        let round = adamite.look.filled(mut v, l, if online { adamite.look.CHOSEN } else { adamite.look.BUTTON }, 24.0, 0.0, 0.0)
+        v.row("circle", ui.Box { w: px(48.0 * l.k), h: px(48.0 * l.k), align: .Center, justify: .Center, style: round }) { mut v =>
+            adamite.look.icon(mut v, l, "picture", picture, 28.0, color, state.0 == .Joining)
+        }
+        two(l, mut v, state.1, state.2, 1.0)
+    }
+    adamite.look.words(mut v, l, "title", "Wi-Fi networks", SIZE, ui.FACE_BOLD, adamite.look.DIM)
+    if m.len(.Wifi) == 0 { adamite.look.dim(mut v, l, "none", adamite.words.NO_WIFI) }
+    list(a, marks, on, mut v, .Wifi, false)
+    if m.joinable() is .Some(wifi) {
+        ask(a, marks, on, mut v, m.join_label(), if wifi.secured { .Some(.Wifi) } else { .None }, .Connect, "Connect")
+    }
+}
+
+priv fn parts(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    adamite.look.bar(mut v, l, "bar", m.parts_bar((l.width / l.k).to_f64()), 10.0)
+    list(a, marks, on, mut v, .Parts, false)
+    adamite.look.lines(mut v, l, "note", m.part_note, SIZE, ui.FACE_REGULAR, adamite.look.DIM)
+    let .Some(open) = m.card else {
+        let all = adamite.model.acts()
+        for i in 0..all.len() {
+            v.row("acts$i", ui.Box { gap: 8.0 * l.k }) { mut v =>
+                for act in all[i] {
+                    let on_home = act == .Home && m.selected_home()
+                    button(a, marks, on, mut v, .Act(act), act.label(), if on_home { adamite.look.ACCENT } else { adamite.look.BUTTON }, .Fill)
+                }
+            }
+        }
+        return
+    }
+    let st = adamite.look.filled(mut v, l, adamite.look.CARD, 14.0, 16.0, 14.0)
+    v.col("card", ui.Box { gap: 12.0 * l.k, style: st }) { mut v =>
+        adamite.look.heading(mut v, l, "title", open.title)
+        if open.is_new() {
+            let kinds = adamite.words.kinds()
+            v.row("kinds", ui.Box { gap: 8.0 * l.k }) { mut v =>
+                for i in 0..kinds.len() {
+                    button(a, marks, on, mut v, .Kind(i), kinds[i].0, if open.kind == i { adamite.look.ACCENT } else { adamite.look.BUTTON }, .Fill)
+                }
+            }
+        }
+        v.row("size", ui.Box { align: .Center, gap: 26.0 * l.k, pad: ui.Insets.xy(14.0 * l.k, 0.0) }) { mut v =>
+            slider(a, marks, on, mut v, .Card)
+            adamite.look.short(mut v, l, "size", open.size(), SIZE, ui.FACE_REGULAR, adamite.look.TEXT)
+        }
+        v.row("ends", ui.Box { justify: .End, gap: 8.0 * l.k }) { mut v =>
+            button(a, marks, on, mut v, .CardCancel, "Cancel", adamite.look.BUTTON, .Hug)
+            button(a, marks, on, mut v, .CardOk, "OK", adamite.look.ACCENT, .Hug)
+        }
+    }
+}
+
+priv fn user(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    if !m.message.is_empty() { adamite.look.warning(mut v, l, "message", m.message) }
+    let pairs: Vec<(adamite.model.Field, Option<adamite.model.Field>)> = [(.FullName, .Some(.Name)), (.Password, .Some(.Repeated)), (.Hostname, .None)]
+    for i in 0..pairs.len() {
+        v.row("pair$i", ui.Box { gap: 18.0 * l.k, align: .End }) { mut v =>
+            labelled(a, marks, on, mut v, pairs[i].0)
+            if pairs[i].1 is .Some(f) { labelled(a, marks, on, mut v, f) } else {
+                check(a, marks, on, mut v, .ShowPassword, "Show the password", m.show_password)
+            }
+        }
+    }
+    check(a, marks, on, mut v, .OwnIds, "Choose the user and group ID", m.own_ids)
+    if m.own_ids {
+        v.row("ids", ui.Box { gap: 18.0 * l.k }) { mut v =>
+            labelled(a, marks, on, mut v, .Uid)
+            labelled(a, marks, on, mut v, .Gid)
+        }
+    }
+}
+
+priv fn labelled(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>, f: adamite.model.Field) {
+    v.col("$f", ui.Box { gap: 2.0 * on.look.k }) { mut v =>
+        adamite.look.plain(mut v, on.look, "label", f.label())
+        field(a, marks, on, mut v, f)
+    }
+}
+
+priv fn confirm(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    let warnings = m.warnings()
+    for i in 0..warnings.len() { adamite.look.warning(mut v, l, "warning$i", warnings[i]) }
+    for s in m.summary() {
+        v.row(s.0, ui.Box { gap: 8.0 * l.k }) { mut v =>
+            let name = adamite.look.ink(mut v, l, SIZE, ui.FACE_REGULAR, adamite.look.DIM)
+            v.text_box("name", s.0, px(170.0 * l.k), .Hug, name)
+            adamite.look.plain(mut v, l, "what", s.1)
+        }
+    }
+    check(a, marks, on, mut v, .Offline, adamite.words.OFFLINE, m.offline)
+    check(a, marks, on, mut v, .RememberWifi, adamite.words.REMEMBER_WIFI, m.remember_wifi)
+    check(a, marks, on, mut v, .Encrypt, adamite.words.ENCRYPT, m.encrypt)
+
+    let focused = m.focus == .Start
+    let ring = m.ring && focused
+    let st = v.style(ui.Style {
+        radius: 16.0 * l.k, bg: adamite.look.some(adamite.look.DANGER), clip_children: true
+        border_w: if ring { 3.0 * l.k } else { 0.0 }, border: adamite.look.some(adamite.look.WHITE)
+    })
+    v.stack("start", ui.Box { h: px(64.0 * l.k), style: st }) { mut v =>
+        if focused { here(v, marks, on) }
+        // Fills the button while it's held.
+        if m.holding {
+            let fill = adamite.look.filled(mut v, l, adamite.look.HELD, 0.0, 0.0, 0.0)
+            v.rect("fill", ui.Box { w: px(l.width * a.held), h: .Fill, style: fill })
+        }
+        v.row("label", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 * l.k }) { mut v =>
+            adamite.look.short(mut v, l, "words", m.start_label(), 20.0, ui.FACE_BOLD, adamite.look.WHITE)
+            if ring && m.has_pad { circle(l, mut v, "A", adamite.look.WHITE) }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { .. } => .Send(.Hold(true))
+        .Up { .. } => .Send(.Hold(false))
+        .Cancel => .Send(.Hold(false))
+        .Leave => .Send(.Hold(false))
+        .Move => {
+            let inside = e.x >= 0.0 && e.y >= 0.0 && e.x <= e.rect.w && e.y <= e.rect.h
+            if inside || !m.holding { .Pass } else { .Send(.Hold(false)) }
+        }
+        _ => .Pass
+    } }
+}
+
+priv fn installing(a: adamite.window.App, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    v.col("installing", ui.Box { h: .Fill, justify: .Center, gap: 24.0 * l.k }) { mut v =>
+        adamite.look.words(mut v, l, "doing", m.doing, 18.0, ui.FACE_BOLD, adamite.look.TEXT)
+        let st = v.style(ui.Style { bg: adamite.look.some(adamite.look.BUTTON), radius: 4.0 * l.k, clip_children: true })
+        v.stack("track", ui.Box { h: px(8.0 * l.k), style: st }) { mut v =>
+            if m.download is .Some(d) {
+                let fill = adamite.look.filled(mut v, l, adamite.look.ACCENT, 4.0, 0.0, 0.0)
+                v.rect("fill", ui.Box { w: px(l.width * d.0.to_f32()), h: .Fill, style: fill })
+            } else {
+                // Goes along by itself, without drawing the page again.
+                let pen = ui.canvas.StrokeStyle {
+                    width: 8.0 * l.k, ink: adamite.look.color(adamite.look.ACCENT), s0: 0.0, s1: 0.3, drift: .Slide { period_ns: 2000000000 }
+                }
+                v.canvas_static("moving", ui.Size { w: l.width, h: 8.0 * l.k }) { mut c =>
+                    c.line(ui.canvas.Pt.new(0.0, 4.0 * l.k), ui.canvas.Pt.new(l.width, 4.0 * l.k), pen)
+                }
+            }
+        }
+        if m.download is .Some(d) { adamite.look.plain(mut v, l, "download", d.1) }
+        adamite.look.plain(mut v, l, "wait", adamite.words.WAIT)
+    }
+}
+
+priv fn export_controls(a: adamite.window.App, marks: Marks, on: On, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let l = on.look
+    if !m.export_prompt && !m.shows(.SaveExport) { return }
+    v.col("export", ui.Box { gap: 8.0 * l.k }) { mut v =>
+        if m.export_prompt {
+            adamite.look.warning(mut v, l, "warning", m.export_warning())
+            if !m.export_note.is_empty() { adamite.look.plain(mut v, l, "note", m.export_note) }
+        }
+        v.row("buttons", ui.Box { justify: .Center, gap: 12.0 * l.k }) { mut v =>
+            if m.export_prompt {
+                button(a, marks, on, mut v, .CancelExport, "Cancel", adamite.look.BUTTON, .Hug)
+                button(a, marks, on, mut v, .ConfirmExport, "Save to USB", adamite.look.ACCENT, .Hug)
+            } else {
+                button(a, marks, on, mut v, .SaveExport, m.export_label(), adamite.look.BUTTON, .Hug)
+            }
+        }
+        if !m.export_prompt && !m.export_note.is_empty() { adamite.look.plain(mut v, l, "note", m.export_note) }
+    }
+}
+
+/// As wide as the window, with keys the same size as in adamite-keyboard.
+priv fn touch_keyboard(a: adamite.window.App, l: adamite.look.Look, width: f32, tall: f32, mut v: ui.View<adamite.window.Msg>) {
+    let m = a.model
+    let gap: f32 = 6.0
+    let step = (width - gap) / adamite.keys.COLUMNS.to_f32()
+    let high = (tall - gap) / 4.0
+    let here: Option<adamite.keys.Key> = if m.has_pad && m.ring { m.keys.here() } else { .None }
+    let keys = m.keys.keys()
+    let back = v.style(ui.Style { bg: adamite.look.some(0x1a201fff) })
+    v.stack("keyboard", ui.Box { h: px(tall), style: back }) { mut v =>
+        for row in 0..4i32 {
+            let top = gap + row.to_f32() * high
+            // Later rows lie over the earlier ones, so each is only as tall as its keys.
+            v.col("place$row", ui.Box { h: px(top + high - gap), pad: ui.Insets { top, left: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("row", ui.Box { h: .Fill }) { mut v =>
+                    let end: f32 = 0.0
+                    for i in in_row(keys, row) {
+                        let key = keys[i]
+                        let left = gap + key.column.to_f32() * step
+                        let w = key.width.to_f32() * step - gap
+                        v.spacer("gap$i", px(left - end), .Fill)
+                        face(a, l, mut v, i, key, w, high - gap, here == Option<adamite.keys.Key>.Some(key))
+                        end = left + w
+                    }
+                }
+            }
+        }
+        if m.accents is .Some(above) { accents(l, mut v, above, keys[above.key], gap, step, high) }
+    }
+}
+
+/// The places of a row's keys, from left to right.
+priv fn in_row(keys: Vec<adamite.keys.Key>, row: i32) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..keys.len() { if keys[i].row == row { found.push(i) } }
+    found.sort_by { x, y => std.Ord.cmp(keys[x].column, keys[y].column) }
+    found
+}
+
+priv fn face(a: adamite.window.App, l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>, i: u64, key: adamite.keys.Key, w: f32, h: f32, ring: bool) {
+    let m = a.model
+    let letter = key.what is .Char(_) || key.what == .Space
+    let pressed = m.key_down == Option<u64>.Some(i) || key.what == .Shift && m.keys.shift != .Off
+    let fill = if pressed { adamite.look.CHOSEN } else if letter { adamite.look.BUTTON } else { 0x282e2dff }
+    let st = v.style(ui.Style {
+        bg: adamite.look.some(fill), radius: 10.0, border_w: if ring { 3.0 } else { 0.0 }, border: adamite.look.some(adamite.look.WHITE)
+    })
+    v.row("key$i", ui.Box { w: px(w), h: px(h), align: .Center, justify: .Center, style: st }) { mut v =>
+        match key.what {
+            .Char(c) => adamite.look.short(mut v, l, "face", std.text.from_scalar(c), 22.0, ui.FACE_MEDIUM, adamite.look.TEXT)
+            .Space => {}
+            .Backspace => adamite.look.icon(mut v, l, "face", "backspace", 26.0, adamite.look.TEXT, false)
+            .Enter => adamite.look.icon(mut v, l, "face", "enter", 26.0, adamite.look.TEXT, false)
+            .Shift => if m.keys.shift == .Locked { adamite.look.icon(mut v, l, "face", "shift-lock", 26.0, adamite.look.ACCENT, false) } else {
+                adamite.look.icon(mut v, l, "face", "shift", 26.0, adamite.look.TEXT, false)
+            }
+            .Page => adamite.look.short(mut v, l, "face", if m.keys.is_symbols() { "abc" } else { "123" }, 18.0, ui.FACE_MEDIUM, adamite.look.TEXT)
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { .. } => .Send(.TouchKey { key: i, x: e.x, ns: e.time_ns })
+        .Move => if m.key_down == Option<u64>.Some(i) { .Send(.TouchMove { x: e.x }) } else { .Pass }
+        .Up { .. } => .Send(.TouchEnd { key: i })
+        .Cancel => .Send(.TouchCancel)
+        _ => .Pass
+    } }
+}
+
+/// The letters above a held key. On the right half they go to the left, with the letter itself last.
+priv fn accents(l: adamite.look.Look, mut v: ui.View<adamite.window.Msg>, above: adamite.model.Accents, key: adamite.keys.Key, gap: f32, step: f32, high: f32) {
+    let one = adamite.window.ACCENT_WIDTH
+    let left = gap + key.column.to_f32() * step
+    if key.column >= adamite.keys.COLUMNS / 2 { left = left + key.width.to_f32() * step - gap - one * above.chars.len().to_f32() }
+    if left < 0.0 { left = 0.0 }
+    // Over the menu for the first row, so it isn't cut off.
+    let top = key.row.to_f32() * high - 60.0
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("above", ui.Box { h: .Hug, pad: ui.Insets { left, top: if top < 0.0 { 0.0 } else { top }, right: 0.0, bottom: 0.0 }, style: over }) { mut v =>
+        let st = v.style(ui.Style { bg: adamite.look.some(0x2e3736ff), radius: 10.0 })
+        v.row("letters", ui.Box { w: .Hug, style: st }) { mut v =>
+            for i in 0..above.chars.len() {
+                let now = i == above.now
+                let pick = v.style(ui.Style { bg: adamite.look.some(if now { adamite.look.ACCENT } else { 0 }), radius: 10.0 })
+                v.row("letter$i", ui.Box { w: px(one), h: px(56.0), align: .Center, justify: .Center, style: pick }) { mut v =>
+                    let c = std.text.from_scalar(above.chars[i])
+                    adamite.look.short(mut v, l, "face", c, 22.0, ui.FACE_MEDIUM, if now { adamite.look.BACKGROUND } else { adamite.look.TEXT })
+                }
+            }
+        }
+    }
+}
+
+/// The wordmark's pixels, straight from its PNG.
+pub fn wordmark() -> image.Image fails { std.Malformed, image.Error } {
+    let png = std.enc.base64_decode_vec(std.bytes.of_str(WORDMARK), .Standard)?
+    image.png_decode(png.view_of(), image.Caps.default(), .Libpng)?
+}

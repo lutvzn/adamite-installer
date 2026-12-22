@@ -1,0 +1,169 @@
+/// The installer's window, drawn with Blood's `ui`. Its state is in model.blood and window.blood, its pages in view.blood.
+namespace adamite
+
+/// The most a window declares at once: the time zones have about 170 rows of two or three pieces.
+const PIECES: u64 = 2048
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, adamite.export.Kernel, adamite.pad.Input, adamite.work.Sys, ui.WindowHost } {
+        let bell = adamite.work.bell() catch { std.os.Errno {} => return 1 }
+        let jobs = std.sync.Channel.new<adamite.model.Job>(0)
+        let found = std.sync.Channel.new<adamite.model.Found>(0)
+        let vt = std.sys.Env.var("XDG_VTNR") ?? ""
+        let code: u8 = 0
+        scope {
+            let one = fork { adamite.work.worker(jobs, found, bell) }
+            let two = fork { adamite.work.worker(jobs, found, bell) }
+            let three = fork { adamite.work.worker(jobs, found, bell) }
+            let four = fork { adamite.work.worker(jobs, found, bell) }
+            let pads = fork { adamite.work.watch_pads(found, bell, vt) }
+            code = window(jobs, found, bell)
+            // Doesn't wait for what the threads are doing, as in Rust. An installation's programs go on without it.
+            std.sys.Process.exit(code)
+            jobs.close()
+            found.close()
+            one.join_ok()
+            two.join_ok()
+            three.join_ok()
+            four.join_ok()
+            pads.join_ok()
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move found)
+        code
+    }
+}
+
+priv fn window(jobs: std.sync.Channel<adamite.model.Job>, found: std.sync.Channel<adamite.model.Found>, bell: i32) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, adamite.work.Sys } {
+    let app = adamite.window.App.new(adamite.model.Model.new(adamite.lists.layouts(), adamite.lists.time_zones()))
+    app.model.start()
+    for job in std.mem.replace(mut app.model.jobs, []) { let _ = jobs.send(job.clone()) }
+    let marks = adamite.view.Marks {
+        keyboard: std.sync.Atomic.new(0u64), focused: std.sync.Atomic.new(0u64), around: std.sync.Atomic.new(0u64),
+    }
+    let r = ui.app.Runner.open<ui.app.Main, adamite.window.Msg>()
+    defer r.close()
+    let opened = false
+    let holding_since: u64 = 0
+    let was_open = false
+    let slides_since: u64 = 0
+    let shown: Option<(adamite.words.Page, adamite.model.Id, u64, bool)> = .None
+    let asked: (u64, u64) = (0, 0)
+    loop {
+        let alive = r.next(mut app, { a, mut sh =>
+            let spec = ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 800.0 } }, motion: .Instant, capacity: PIECES,
+            }
+            sh.window_with(ui.app.MAIN, "Install Adamite", spec)
+            // Asks first.
+            sh.on_close(.Close)
+            sh.on_change { info => .Window(info) }
+            sh.fd(bell, .Bell)
+            if a.model.holding || a.slid != (if a.model.keys_open { 1.0 } else { 0.0 }) { sh.frame() }
+        }, { _id, a, mut v => adamite.view.draw(a, marks, mut v) }, { mut a, move msg, mut cmds =>
+            if msg is .Focus(bits) { cmds.focus(ui.Id { bits }) }
+            if msg is .Bell {
+                adamite.work.heard(bell)
+                loop {
+                    let next = found.try_recv()
+                    match move next { .Ok(what) => { let _ = a.model.take(move what) }, .Err(_) => break }
+                }
+            }
+            a.on(msg)
+            for job in std.mem.replace(mut a.model.jobs, []) {
+                if job is .After { ms, later } { cmds.after(std.time.millis(ms.to_i64()), .Later(later.clone())) } else { let _ = jobs.send(job.clone()) }
+            }
+        })
+        if !alive { break }
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { return 2 }
+            opened = true
+            let picture: Option<image.Image> = try adamite.view.wordmark()
+            if picture is .Some(p) {
+                let _ = r.with_window(ui.app.MAIN) { mut sh => app.wordmark = sh.upload_image(p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()) }
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        if app.model.holding {
+            let now = std.sys.Clock.now()
+            if holding_since == 0 { holding_since = now }
+            app.held = ui.clamp01((now - holding_since).to_f32() / (adamite.words.HOLD * 1000000).to_f32())
+            r.invalidate(ui.app.MAIN)
+        } else { holding_since = 0 }
+        // The touch keyboard slides in and out in 0.12 seconds, slower towards the end.
+        let open = app.model.keys_open
+        if open != was_open {
+            was_open = open
+            slides_since = std.sys.Clock.now()
+        }
+        let to: f32 = if open { 1.0 } else { 0.0 }
+        if app.slid != to {
+            let left = 1.0 - ui.clamp01((std.sys.Clock.now() - slides_since).to_f32() / 120000000.0)
+            let done = 1.0 - left * left * left
+            app.slid = if open { done } else { 1.0 - done }
+            r.invalidate(ui.app.MAIN)
+        }
+
+        if app.model.closed { break }
+        if app.closing {
+            app.closing = false
+            // Blood asks the same when the screen is gone, and then no title can be set. That does end it.
+            let there = false
+            let _ = r.with_window(ui.app.MAIN) { mut sh => there = sh.set_title("Install Adamite") }
+            if !there { break }
+        }
+
+        // What the last draw put where, for the keyboard and for scrolling.
+        let m = app.model
+        let row = if m.focus is .List(list) { m.at(list) } else { 0 }
+        let now = (m.page, m.focus, row, m.keys_open)
+        let move_there = shown != Option<(adamite.words.Page, adamite.model.Id, u64, bool)>.Some(now)
+        let center = if shown is .Some(s) { s.0 != m.page } else { true }
+        shown = .Some(now)
+        let wants = marks.keyboard.load(.Relaxed)
+        let has: u64 = 0
+        let pressing = false
+        let leased = r.take_slot(0)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(0, move slot)
+            has = slot.session.scene.focused().bits
+            pressing = !slot.session.scene.pressed().is_none() || slot.session.scene.is_dragging()
+            let moved = false
+            if app.pan is .Some(p) { moved = scroll(mut slot.session.scene, ui.Id { bits: p.0 }, -p.1) }
+            if move_there {
+                moved = reveal(mut slot.session.scene, ui.Id { bits: marks.focused.load(.Relaxed) }, ui.Id { bits: marks.around.load(.Relaxed) }, center) || moved
+            }
+            if moved { slot.session.invalidate() }
+        }
+        app.pan = .None
+        // A press gives the keyboard to what was pressed. It goes back, but isn't asked for twice.
+        // Not before it's let go, because taking the keyboard away cancels the press.
+        if !pressing && has != wants && asked != (has, wants) {
+            asked = (has, wants)
+            let _ = r.send(mut app, ui.app.MAIN, .Focus(wants)) { mut _a, move msg, mut cmds => if msg is .Focus(bits) { cmds.focus(ui.Id { bits }) } }
+        } else if has == wants { asked = (0, 0) }
+    }
+    0
+}
+
+/// Moves what's in a list or the page up by so much, as far as it goes.
+priv fn scroll(mut scene: ui.Scene<adamite.window.Msg>, id: ui.Id, by: f32) -> bool {
+    let .Some(r) = scene.rect_of(id) else { return false }
+    let .Some(range) = scene.scroll_range(r.x + r.w / 2.0, r.y + r.h / 2.0) else { return false }
+    let to = ui.Id { bits: range.key }
+    if to != id { return false }
+    let now = scene.now_ns
+    scene.eph.scroll_by(id, by, range.most, now)
+}
+
+/// Scrolls until all of it shows.
+priv fn reveal(mut scene: ui.Scene<adamite.window.Msg>, what: ui.Id, around: ui.Id, center: bool) -> bool {
+    let .Some(w) = scene.rect_of(what) else { return false }
+    let .Some(a) = scene.rect_of(around) else { return false }
+    let by: f32 = 0.0
+    if w.y < a.y { by = w.y - a.y }
+    if w.y + w.h > a.y + a.h { by = w.y + w.h - a.y - a.h }
+    if center && by != 0.0 { by = w.y + w.h / 2.0 - a.y - a.h / 2.0 }
+    by != 0.0 && scroll(mut scene, around, by)
+}

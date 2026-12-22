@@ -1,0 +1,259 @@
+/// The internet connection, through NetworkManager's nmcli. A port of ../src/network.rs.
+namespace adamite.network
+
+const CONNECTIONS: str = "NetworkManager/system-connections"
+const MAX_KEYFILE: u64 = 1048576
+const NO_ACTIVE_WIFI: str = "The selected Wi-Fi connection is no longer active."
+const NO_KEYFILE: str = "The selected Wi-Fi connection has no supported saved profile."
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+/// A snapshot of the selected Wi-Fi keyfile, including any system-owned secrets it contains.
+pub struct Profile { pub uuid: str, pub keyfile: str }
+
+@derive(Eq, Show)
+pub struct Wifi { pub name: str, pub signal: u8, pub secured: bool }
+
+priv fn nmcli(args: Vec<str>) -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output("nmcli", args)?
+    if out.ok { return out.stdout.clone() }
+    // nmcli's own message, such as "Secrets were required, but not provided."
+    let why = out.stderr.trim()
+    fail problem(std.text.strip_prefix(why, "Error: ") ?? why)
+}
+
+/// What it's connected through, if it can reach the internet.
+pub fn connected() -> Option<str> needs { std.sys.Process } {
+    let state = nmcli(["-t", "-g", "CONNECTIVITY", "general"]) ?? ""
+    if state.trim() != "full" { return .None }
+    let .Ok(active) = try nmcli(["-t", "-g", "NAME,TYPE", "connection", "show", "--active"]) else { return .None }
+    for line in active.lines() {
+        let f = fields(line)
+        if f.len() > 1 && f[1] != "loopback" && f[1] != "bridge" { return .Some(f[0].clone()) }
+    }
+    .Some("")
+}
+
+/// The Wi-Fi networks in reach, the strongest first, each name once.
+pub fn wifis() -> Vec<Wifi> needs { std.sys.Process } {
+    parse_wifis(nmcli(["-t", "-g", "SSID,SIGNAL,SECURITY", "device", "wifi", "list"]) ?? "")
+}
+
+pub fn connect(wifi: Wifi, password: str) needs { std.sys.Process } fails { adamite.run.Problem } {
+    let args: Vec<str> = ["device", "wifi", "connect", wifi.name.clone()]
+    // passwd-file only works with "connection up" on a profile that already exists.
+    if wifi.secured {
+        args.push("password")
+        args.push(password.clone())
+    }
+    let _ = nmcli(args) catch { adamite.run.Problem { why } =>
+        // What nmcli says for a wrong password.
+        if why.contains("Secrets were required") {
+            fail problem("The password is wrong.")
+        } else if wifi.secured {
+            // For example, nmcli may quote an invalid password in its error.
+            fail problem("Could not connect to the Wi-Fi network.")
+        } else {
+            fail problem(why)
+        }
+    }
+}
+
+/// Only offer to keep the current Wi-Fi connection when that's unambiguous.
+pub fn active_wifi() -> Option<str> needs { std.sys.Process } {
+    let rows = active_wifi_rows(active_connections() ?? "")
+    if rows.len() != 1 || storage(rows[0].1).is_none() { return .None }
+    .Some(rows[0].0.clone())
+}
+
+/// Capture just the selected, still-active on-disk Wi-Fi profile.
+pub fn profile(uuid: str) -> Profile needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { adamite.run.Problem } {
+    let filename = active_file(uuid)?
+    let .Some(base) = storage(filename) else { fail problem(NO_KEYFILE) }
+    for dir in [base.clone(), "$base/NetworkManager", "$base/$CONNECTIONS"] {
+        if !checked_directory(dir, 0) { fail problem(NO_KEYFILE) }
+    }
+    let .Some(text) = read_keyfile(filename, 0) else { fail problem(NO_KEYFILE) }
+    let .Some(keyfile) = autoconnect_keyfile(text, uuid) else { fail problem(NO_KEYFILE) }
+    // Detect a disconnect or profile replacement while the snapshot was taken.
+    if active_file(uuid)? != filename { fail problem(NO_ACTIVE_WIFI) }
+    Profile { uuid: uuid.clone(), keyfile: keyfile.clone() }
+}
+
+priv fn active_file(uuid: str) -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    for row in active_wifi_rows(active_connections()?) { if row.0 == uuid { return row.1.clone() } }
+    fail problem(NO_ACTIVE_WIFI)
+}
+
+priv fn active_connections() -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    nmcli(["-g", "UUID,TYPE,STATE,FILENAME", "connection", "show", "--active"]) catch {
+        adamite.run.Problem { .. } => fail problem("Could not check the active Wi-Fi connection.")
+    }
+}
+
+/// The UUIDs and files.
+pub fn active_wifi_rows(active: str) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = []
+    for line in active.lines() {
+        let f = fields(line)
+        if f.len() != 4 || adamite.firmware.canonical_uuid(f[0]).is_none() || !wifi_type(f[1]) || f[2] != "activated" { continue }
+        rows.push((f[0].clone(), f[3].clone()))
+    }
+    rows
+}
+
+priv fn wifi_type(kind: str) -> bool { kind == "wifi" || kind == "802-11-wireless" }
+
+/// /etc or /run, if the file is directly in one of their folders for connections.
+pub fn storage(path: str) -> Option<str> {
+    for base in ["/etc", "/run"] {
+        let name = std.text.strip_prefix(path, "$base/$CONNECTIONS/") ?? ""
+        if !name.is_empty() && !name.contains("/") && name != ".." && name != "." { return .Some(base.clone()) }
+    }
+    .None
+}
+
+/// What's open there, never through a link, if only its owner can change it.
+priv fn owned(path: str, owner: u32, others: u16) -> Option<std.sys.Stat> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = fd.fstat()?
+        let meta = std.sys.stat_meta(raw)
+        let mode = std.sys.stat_mode(raw)
+        if std.sys.stat_uid(raw) == owner && mode & others == 0 { Option<std.sys.Stat>.Some(meta) } else { .None }
+    } catch { std.sys.IoError { .. } => .None, std.os.Errno { .. } => .None }
+}
+
+pub fn checked_directory(path: str, owner: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if owned(path, owner, 0o022) is .Some(meta) { meta.kind is .Dir } else { false }
+}
+
+/// The parent directories are already checked: only their owner can replace entries.
+pub fn read_keyfile(path: str, owner: u32) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(meta) = owned(path, owner, 0o077) else { return .None }
+    if !(meta.kind is .File) || meta.len > MAX_KEYFILE { return .None }
+    let text = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_KEYFILE)?.to_str()? } catch {
+        std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None,
+    }
+    if text.contains("\0") { .None } else { .Some(text) }
+}
+
+pub fn autoconnect_keyfile(input: str, uuid: str) -> Option<str> {
+    let output = ""
+    let group = ""
+    let connection = false
+    let matched_uuid = false
+    let matched_type = false
+    for line in input.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            group = trimmed[1..trimmed.len() - 1].clone()
+            if group == "connection" {
+                if connection { return .None }
+                connection = true
+            }
+        }
+        let eq = trimmed.find("=") ?? trimmed.len()
+        let key = trimmed[0..eq].trim()
+        let value = if eq < trimmed.len() { trimmed[eq + 1..trimmed.len()].trim() } else { "" }
+        let pair = eq < trimmed.len()
+        if group == ".nmmeta" {
+            // Runtime files can carry bookkeeping that isn't valid on the installed system.
+            if pair && (key == "nm-generated" || key == "volatile" || key == "external") && value != "false" && value != "0" { return .None }
+            continue
+        }
+        if group == "connection" && pair {
+            if key == "uuid" {
+                if matched_uuid || value != uuid { return .None }
+                matched_uuid = true
+            } else if key == "type" {
+                if matched_type || !wifi_type(value) { return .None }
+                matched_type = true
+            } else if key == "autoconnect" {
+                continue
+            }
+        }
+        output.push("$line\n")
+        if group == "connection" && trimmed == "[connection]" { output.push("autoconnect=true\n") }
+    }
+    if matched_uuid && matched_type { .Some(output) } else { .None }
+}
+
+/// Install the saved profile without replacing a file in the target connection directory.
+pub fn install(p: Profile, root: str) needs { std.sys.Fs, std.os.Libc } fails { adamite.run.Problem } {
+    let failed = "Could not save the Wi-Fi profile to the installed system."
+    let owner = std.os.current_euid() ?? 0
+    if !checked_directory(root, owner) { fail problem(failed) }
+    let dir = root.clone()
+    for part in [("etc", 0o755u32), ("NetworkManager", 0o755u32), ("system-connections", 0o700u32)] {
+        dir.push("/${part.0}")
+        std.sys.Fs.create_dir_mode(dir, part.1) catch {
+            std.sys.IoError { kind, .. } => if kind != .Exists { fail problem(failed) }
+        }
+        if !checked_directory(dir, owner) { fail problem(failed) }
+    }
+    // Publish the completed file atomically, without replacing an existing file or symlink. Only the owner
+    // can write to this folder, and one installer runs at a time, so a leftover is from a stopped one.
+    let temp = std.path.OsPath.from_str("$dir/.adamite.tmp")
+    let _ = try std.sys.Fs.remove_os(temp)
+    let done = try {
+        let fd = std.sys.Fs.open_mode_os(temp, .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(p.keyfile))?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.link_os(temp, std.path.OsPath.from_str("$dir/adamite-${p.uuid}.nmconnection"))?
+    }
+    let _ = try std.sys.Fs.remove_os(temp)
+    match done {
+        .Ok(_) => {}
+        .Err(e) => fail problem(if e.kind == .Exists { "The installed system already has this Wi-Fi profile." } else { failed })
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { std.sys.IoError { .. } => fail problem(failed) }
+}
+
+/// nmcli's terse lines: fields split by `:`, which a name has as `\:`.
+pub fn fields(line: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let one = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '\\' {
+            one.push(line[from..i])
+            from = i + 1
+            i += 2
+        } else {
+            if line.byte(i) == ':' {
+                one.push(line[from..i])
+                all.push(one.clone())
+                one = ""
+                from = i + 1
+            }
+            i += 1
+        }
+    }
+    if from < line.len() { one.push(line[from..line.len()]) }
+    all.push(one)
+    all
+}
+
+pub fn parse_wifis(list: str) -> Vec<Wifi> {
+    let found: Vec<Wifi> = []
+    for line in list.lines() {
+        let f = fields(line)
+        // Hidden networks have no name to show.
+        if f.len() != 3 || f[0].is_empty() { continue }
+        let signal = std.num.parse_u8(f[1]) ?? 0
+        found.push(Wifi { name: f[0].clone(), signal, secured: !f[2].is_empty() && f[2] != "--" })
+    }
+    // One name can have several access points. The strongest stays.
+    found.sort_by { a, b => b.signal.cmp(a.signal) }
+    let wifis: Vec<Wifi> = []
+    for w in found {
+        let seen = false
+        for other in wifis { if other.name == w.name { seen = true } }
+        if !seen { wifis.push(w.clone()) }
+    }
+    wifis
+}

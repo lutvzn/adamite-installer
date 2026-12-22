@@ -1,0 +1,76 @@
+/// The tests of ../src/interrupted.rs.
+namespace adamite.interrupted
+
+const FIRST: str = "11111111-1111-1111-1111-111111111111"
+const SECOND: str = "22222222-2222-2222-2222-222222222222"
+
+fn disk(old_kind: str, old_fs: str, new_kind: str, new_fs: str) -> adamite.disk.Disk {
+    adamite.disk.Disk {
+        seq: 7, size: 100000000000, model: "test", serial: "test", kind: .Internal, partitions: 2, windows: false,
+        parts: [
+            adamite.disk.Part { number: 3, start: 0, size: 512, fstype: old_fs.clone(), kind: old_kind.clone(), label: "" },
+            adamite.disk.Part { number: 5, start: 512, size: 512, fstype: new_fs.clone(), kind: new_kind.clone(), label: "" },
+        ],
+    }
+}
+
+fn switched() -> adamite.disk.Disk { disk("Linux filesystem", "vfat", "EFI System", "vfat") }
+
+fn marker() -> Marker { Marker { original: 3, original_partuuid: FIRST, esp_partuuid: SECOND } }
+
+fn refuses(original: u32, new: u32, first: str, second: str) -> bool {
+    try { let _ = checked(switched(), original, new, first, second)?; false } catch { adamite.run.Problem { .. } => true }
+}
+
+test "records only partitions it can tell apart" {
+    assert checked(switched(), 3, 5, FIRST, SECOND)? == marker()
+    assert refuses(3, 3, FIRST, SECOND) && refuses(4, 5, FIRST, SECOND) && refuses(3, 0, FIRST, SECOND)
+    assert refuses(3, 5, FIRST, FIRST) && refuses(3, 5, "", SECOND) && refuses(3, 5, FIRST, "a b")
+    let path = switched().path()
+    assert partition_number(switched(), "$path-part5") == 5
+    for bad in ["$path-part05", "$path-part", "$path-part5x", "/dev/sda5", "/dev/disk/by-diskseq/70-part5"] {
+        assert partition_number(switched(), bad) == 0
+    }
+}
+
+test "accepts only a whole marker" {
+    let text = encode(marker())
+    assert parse(text) == Option<Marker>.Some(marker())
+    for n in 0..text.len() { assert parse(text[0..n]).is_none() }
+    for bad in ["${text}x\n", text.replace(" 1 ", " 2 "), text.replace(" 3 ", " 0 "), text.replace(" 3 ", " 03 "),
+        text.replace(SECOND, FIRST), text.replace("\n", " more\n"), text.replace("\n", "\r\n")] {
+        assert parse(bad).is_none()
+    }
+}
+
+test "repairs only the state it recorded" {
+    assert matches(switched(), 5, marker(), FIRST, SECOND)
+    // It stopped after restoring the type.
+    assert matches(disk("EFI System", "vfat", "EFI System", "vfat"), 5, marker(), FIRST, SECOND)
+    assert !matches(disk("Microsoft basic data", "vfat", "EFI System", "vfat"), 5, marker(), FIRST, SECOND)
+    assert !matches(disk("Linux filesystem", "ext4", "EFI System", "vfat"), 5, marker(), FIRST, SECOND)
+    assert !matches(disk("Linux filesystem", "vfat", "Linux filesystem", "vfat"), 5, marker(), FIRST, SECOND)
+    assert !matches(switched(), 3, marker(), FIRST, SECOND) && !matches(switched(), 6, marker(), FIRST, SECOND)
+    assert !matches(switched(), 5, marker(), SECOND, FIRST) && !matches(switched(), 5, marker(), "", "")
+}
+
+test "writes, reads and clears it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("adamite-interrupted")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        assert read_marker(root).is_none()
+        clear(root)?
+        write_marker(root, marker())?
+        assert read_marker(root) == Option<Marker>.Some(marker())
+        // Never replaces one.
+        let again = try write_marker(root, marker())
+        assert again.is_err() && read_marker(root) == Option<Marker>.Some(marker())
+        clear(root)?
+        assert read_marker(root).is_none()
+        // Nor follows a link.
+        std.sys.write_text("$root/elsewhere", encode(marker()))?
+        std.sys.Fs.symlink("$root/elsewhere", "$root/$MARKER")?
+        assert read_marker(root).is_none()
+    }
+}

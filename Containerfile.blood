@@ -1,0 +1,18 @@
+# What Containerfile.bench has, plus Blood and its `ui` with blood/host.patch. See "Blood port" in HANDOFF.md.
+FROM localhost/adamite-installer-bench:latest
+RUN dnf -y install --setopt=install_weak_deps=False clang lld git unzip patch wayland-devel wayland-protocols-devel \
+        libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel freetype-devel harfbuzz-devel fontconfig-devel vulkan-loader-devel && \
+    dnf clean all
+RUN set -e; cd /tmp; \
+    curl -fsSLo blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz; \
+    curl -fsSLo wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip; \
+    echo '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tar.gz' | sha256sum -c; \
+    echo '95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip' | sha256sum -c; \
+    mkdir /opt/blood; tar -xzf blood.tar.gz -C /opt/blood; ln -s /opt/blood/blood /usr/local/bin/; \
+    unzip -q wgpu.zip -d wgpu; mv wgpu/lib/libwgpu_native.so /usr/lib64/; mv wgpu/include/webgpu /usr/local/include/; \
+    rm -r blood.tar.gz wgpu.zip wgpu
+COPY blood/host.patch /opt/host.patch
+RUN git clone -q -c advice.detachedHead=false --depth 1 -b v0.0.19 https://github.com/anomalyco/blood /blood && \
+    test "$(git -C /blood rev-parse --short HEAD)" = 2d107f1 && \
+    git -C /blood apply /opt/host.patch && mkdir /blood/pkg/adamite /blood/pkg/data
+WORKDIR /blood/pkg/adamite

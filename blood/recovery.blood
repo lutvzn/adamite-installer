@@ -1,0 +1,334 @@
+/// Recovery runs on an existing system, without calling the installer partitioning or user setup.
+/// A port of ../src/recovery.rs.
+namespace adamite.recovery
+
+const STATEROOT: str = "ostree/deploy/default"
+const HOME: str = "ostree/deploy/default/var/home"
+const REPO: str = "ostree/repo"
+const CHANGED: str = "The disk or recovery option changed. Choose it again."
+
+@derive(Eq, Show)
+pub enum Recovery {
+    Interrupted { esp: u32, original: u32 }
+    Firmware { esp: u32, uuid: str, label: str }
+    Reinstall { root: u32, system: System }
+}
+
+@derive(Eq, Show)
+pub struct System { pub uuid: str, pub deployment: str, pub origin: str }
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Checking
+    /// Only next to Windows.
+    MakingRoom
+    Copying
+    SettingUp
+    Finishing
+}
+
+/// As the log and the diagnostics say it.
+pub fn Step.name(s: Step) -> str {
+    match s {
+        .Checking => "Checking", .MakingRoom => "MakingRoom", .Copying => "Copying", .SettingUp => "SettingUp",
+        .Finishing => "Finishing",
+    }
+}
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+/// A heading and a line.
+pub fn Recovery.words(r: Recovery) -> (str, str) {
+    match r {
+        .Interrupted { original, .. } => ("Repair an interrupted installation", "Restore partition $original as an EFI system partition."),
+        .Firmware { esp, label, .. } => (
+            "Restore the $label boot entry",
+            "Add the missing entry for EFI partition $esp so the firmware tries it first.",
+        ),
+        .Reinstall { root, .. } => (
+            "Reinstall Adamite and keep your files",
+            "Use the image on this USB stick to redeploy Adamite on partition $root, keeping your accounts and home folders. Back up your files first.",
+        ),
+    }
+}
+
+const FAT_RO: (str, str) = ("vfat", "ro,nosuid,nodev,noexec")
+const FAT_RW: (str, str) = ("vfat", "rw,nosuid,nodev,noexec")
+const BTRFS_RO: (str, str) = ("btrfs", "ro,rescue=nologreplay,subvolid=5,nosuid,nodev,noexec")
+/// OSTree runs semodule from the new deployment inside its own sandbox.
+const BTRFS_RW: (str, str) = ("btrfs", "rw,subvolid=5,nosuid,nodev,exec")
+
+/// Probes only unmounted partitions, with no journal replay on Btrfs.
+pub fn options(disk: adamite.disk.Disk) -> Vec<Recovery> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let found: Vec<Recovery> = []
+    if !(disk.is_unchanged() ?? false) { return found }
+    for part in disk.parts {
+        let number = part.number
+        if part.kind == "EFI System" && part.fstype == "vfat" {
+            let _ = try mounted(disk.partition(number), FAT_RO) { mount =>
+                if adamite.interrupted.pending(disk, number, mount) is .Some(original) {
+                    found.push(.Interrupted { esp: number, original })
+                }
+                if (try adamite.firmware.missing(disk, number, mount)) is .Ok(m) {
+                    for entry in m.entries { found.push(.Firmware { esp: number, uuid: m.uuid.clone(), label: entry.label.clone() }) }
+                }
+                .Ok(true)
+            }
+        } else if part.fstype == "btrfs" && adamite.source.can_install_offline() {
+            let looked = try mounted(disk.partition(number), BTRFS_RO) { mount => try system(mount) }
+            if looked is .Ok(s) { found.push(.Reinstall { root: number, system: s.clone() }) }
+        }
+    }
+    found
+}
+
+pub fn run(disk: adamite.disk.Disk, action: Recovery, step: |Step| -> ())
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { adamite.run.Problem } {
+    unchanged(disk)?
+    match action {
+        .Interrupted { esp, original } => finish_switch(disk, esp, original, step)?
+        .Firmware { esp, uuid, label } => {
+            adamite.firmware.check_access()?
+            // Read the loader and current firmware state again; the row may be stale.
+            let entry = mounted(disk.partition(esp), FAT_RO) { mount => try {
+                let now = adamite.firmware.missing(disk, esp, mount)?
+                let same: Option<adamite.firmware.Entry> = .None
+                for e in now.entries { if e.label == label && now.uuid == uuid { same = .Some(e.clone()) } }
+                let .Some(e) = same else { fail problem(CHANGED) }
+                e.clone()
+            } }?
+            unchanged(disk)?
+            if adamite.firmware.partition_uuid(disk, esp)? != uuid { fail problem(CHANGED) }
+            step(.SettingUp)
+            adamite.firmware.restore(disk, esp, entry)?
+            step(.Finishing)
+        }
+        .Reinstall { root, system } => reinstall(disk, root, system, step)?
+    }
+}
+
+priv fn unchanged(disk: adamite.disk.Disk) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    if !disk.is_unchanged()? { fail problem(CHANGED) }
+}
+
+priv fn has_kind(disk: adamite.disk.Disk, number: u32, kind: str) -> bool {
+    for p in disk.parts { if p.number == number && p.kind == kind { return true } }
+    false
+}
+
+priv fn finish_switch(disk: adamite.disk.Disk, esp: u32, original: u32, step: |Step| -> ())
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { adamite.run.Problem } {
+    let partition = disk.partition(esp)
+    mounted(partition, FAT_RO) { mount => try {
+        if adamite.interrupted.pending(disk, esp, mount) != Option<u32>.Some(original) { fail problem(CHANGED) }
+    } }?
+    unchanged(disk)?
+    step(.SettingUp)
+    if !has_kind(disk, original, "EFI System") { adamite.parts.set_type(disk, original, adamite.editor.EFI)? }
+    let .Some(current) = disk.refreshed() else { fail problem(CHANGED) }
+    if !has_kind(current, original, "EFI System") { fail problem("The original EFI partition hasn't been restored.") }
+    step(.Finishing)
+    mounted(partition, FAT_RW) { mount => try {
+        if adamite.interrupted.pending(current, esp, mount) != Option<u32>.Some(original) { fail problem(CHANGED) }
+        adamite.interrupted.clear(mount)?
+    } }?
+}
+
+/// A new folder only root can look into.
+priv fn scratch() -> str needs { std.sys.Fs, std.sys.Random } fails { adamite.run.Problem } {
+    let id = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail problem("There's no randomness.") }
+    let path = "/run/adamite-recovery-"
+    for b in id { path.push("$b") }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { std.sys.IoError { .. } => fail problem("$path: it couldn't be made") }
+    path
+}
+
+/// Mounts a partition for as long as `work` takes. The folder stays if it can't be unmounted.
+priv fn mounted<T>(partition: str, how: (str, str), work: |str| -> Result<T, adamite.run.Problem>) -> T
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { adamite.run.Problem } {
+    let at = scratch()?
+    defer { let _ = try std.sys.Fs.remove(at) }
+    adamite.run.command("mount", ["-t", how.0.clone(), "-o", how.1.clone(), partition.clone(), at.clone()], .None)?
+    let result = work(at)
+    adamite.run.command("umount", [at.clone()], .None)?
+    result?
+}
+
+priv fn reinstall(disk: adamite.disk.Disk, root: u32, expected: System, step: |Step| -> ())
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { adamite.run.Problem } {
+    let partition = disk.partition(root)
+    let image = adamite.source.prepare_stick()?
+    unchanged(disk)?
+    mounted(partition, BTRFS_RO) { mount => try { if system(mount)? != expected { fail problem(CHANGED) } } }?
+    unchanged(disk)?
+    step(.Copying)
+    mounted(partition, BTRFS_RW) { mount => try {
+        if system(mount)? != expected { fail problem(CHANGED) }
+        redeploy(mount, image, expected, step)?
+    } }?
+}
+
+priv fn system(mount: str) -> System needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    for directory in [REPO, HOME, "boot/grub2"] { let _ = real_path(mount, directory, true)? }
+    for file in ["boot/grub2/grub.cfg", "ostree/repo/config"] { let _ = real_path(mount, file, false)? }
+    if read("ostree", ["--repo=$mount/$REPO", "config", "get", "sysroot.bootloader"])?.trim() != "none" {
+        fail problem("Reinstall needs an existing Adamite GRUB configuration.")
+    }
+    if !on_one_device(read("btrfs", ["filesystem", "show", "--raw", mount.clone()])?) {
+        fail problem("Reinstall needs an Adamite installation on a single partition.")
+    }
+    let info = deployments(mount)?
+    if info.is_empty() { fail problem(CHANGED) }
+    let .Some(deployment) = deployment_name(info[0]) else { fail problem(CHANGED) }
+    if adamite.json.get(info[0], "staged").as_bool() != Option<bool>.Some(false)
+        || adamite.json.text(info[0], "stateroot") != "default" { fail problem(CHANGED) }
+    let file = real_path(mount, "$STATEROOT/deploy/$deployment.origin", false)?
+    let .Some(origin) = supported_origin(std.sys.Fs.read_text(file) ?? "") else {
+        fail problem("This partition doesn't have a supported Adamite installation.")
+    }
+    let uuid = read("findmnt", ["-n", "-o", "UUID", "--mountpoint", mount.clone()])?.trim()
+    if uuid.is_empty() { fail problem(CHANGED) }
+    System { uuid, deployment: deployment.clone(), origin: origin.clone() }
+}
+
+pub fn on_one_device(said: str) -> bool {
+    for line in said.lines() { if line.trim().starts_with("Total devices 1 ") { return true } }
+    false
+}
+
+pub fn supported_origin(text: str) -> Option<str> {
+    for line in text.lines() {
+        let reference = std.text.strip_prefix(line, "container-image-reference=") ?? ""
+        if reference.is_empty() { continue }
+        for tag in ["latest", "experimental"] {
+            if reference == "ostree-unverified-registry:ghcr.io/adamitelinux/adamite:$tag" { return .Some(reference.clone()) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn read(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output(program, args)?
+    if !out.ok { fail problem("$program couldn't read the installed system.") }
+    out.stdout.clone()
+}
+
+priv fn deployments(mount: str) -> Vec<std.json.Value> needs { std.sys.Process } fails { adamite.run.Problem } {
+    let .Some(json) = adamite.json.parse(read("ostree", ["admin", "status", "--sysroot=$mount", "--json"])?) else { fail problem(CHANGED) }
+    let .Some(all) = adamite.json.items(adamite.json.get(json, "deployments")) else { fail problem(CHANGED) }
+    all.clone()
+}
+
+pub fn is_checksum(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64u64 { if !adamite.firmware.is_hex(text.byte(i)) { return false } }
+    true
+}
+
+pub fn deployment_name(value: std.json.Value) -> Option<str> {
+    let commit = adamite.json.text(value, "checksum")
+    let .Some(serial) = adamite.json.number(value, "serial") else { return .None }
+    if is_checksum(commit) { .Some("$commit.$serial") } else { .None }
+}
+
+/// The path, if there's no link on the way.
+pub fn real_path(root: str, relative: str, directory: bool) -> str needs { std.sys.Fs } fails { adamite.run.Problem } {
+    let path = root.clone()
+    let parts = relative.split("/")
+    for i in 0..parts.len() {
+        path.push("/${parts[i]}")
+        let .Ok(meta) = try std.sys.Fs.lstat(path) else { fail problem(CHANGED) }
+        let good = if directory || i + 1 < parts.len() { meta.kind is .Dir } else { meta.kind is .File }
+        if !good { fail problem(CHANGED) }
+    }
+    path
+}
+
+priv fn redeploy(mount: str, image: str, expected: System, step: |Step| -> ())
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { adamite.run.Problem } {
+    let dir = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let origin = "$dir/origin"
+    let digest = "$dir/commit"
+    std.sys.write_text(origin, "[origin]\ncontainer-image-reference=${expected.origin}\n") catch {
+        std.sys.IoError { .. } => fail problem("$origin: it couldn't be written")
+    }
+    let before = deployments(mount)?
+    let passwd = accounts(mount, expected.deployment)?
+    let repo = "$mount/$REPO"
+    let image_dir = std.text.strip_prefix(image, "oci:") ?? ""
+    let image_dir = std.text.strip_suffix(image_dir, ":adamite") ?? ""
+    if image_dir.is_empty() { fail problem("Missing USB image.") }
+    let args: Vec<str> = ["internals", "ostree-container", "image", "pull"]
+    // Older ISO builds use a positional repository, newer bootc uses --repo.
+    if read("bootc", ["internals", "ostree-container", "image", "pull", "--help"])?.contains("--repo") { args.push("--repo") }
+    for arg in [repo.clone(), "--ostree-digestfile", digest.clone(), "ostree-unverified-image:$image"] { args.push(arg.clone()) }
+    sandbox(mount, dir, image_dir, "/usr/bin/bootc", args)?
+    let commit = (std.sys.Fs.read_text(digest) ?? "").trim()
+    if !is_checksum(commit) { fail problem("The USB image didn't produce an OSTree commit.") }
+    // Import can reuse files already in the repo. Check the stored objects before OSTree checks out the image
+    // and runs its SELinux helper.
+    sandbox(mount, dir, "", "/usr/bin/ostree", ["--repo=$repo", "fsck", "--quiet"]) catch {
+        adamite.run.Problem { .. } => fail problem("The installed OSTree repository didn't pass its integrity check.")
+    }
+    step(.SettingUp)
+    sandbox(mount, dir, "", "/usr/bin/ostree", [
+        "admin", "--sysroot=$mount", "deploy", "--stateroot=default", "--retain", "--no-prune", "--not-as-default",
+        "--origin-file", origin.clone(), commit.clone(),
+    ])?
+    let old: Vec<str> = []
+    for entry in before { if deployment_name(entry) is .Some(name) { old.push(name.clone()) } }
+    let added: Option<(str, u64)> = .None
+    for entry in deployments(mount)? {
+        let .Some(name) = deployment_name(entry) else { continue }
+        if adamite.json.text(entry, "stateroot") != "default" || adamite.json.text(entry, "checksum") != commit || old.contains(name) { continue }
+        let .Some(index) = adamite.json.number(entry, "index") else { fail problem(CHANGED) }
+        added = .Some((name.clone(), index))
+        break
+    }
+    let .Some(new) = added else { fail problem("The new Adamite deployment couldn't be found.") }
+    let now = accounts(mount, new.0)?
+    for account in passwd {
+        if !now.contains(account) {
+            fail problem("The new image couldn't keep the existing accounts. The previous system is still selected.")
+        }
+    }
+    sandbox(mount, dir, "", "/usr/bin/ostree", ["admin", "--sysroot=$mount", "set-default", "${new.1}"])?
+    step(.Finishing)
+}
+
+priv fn accounts(mount: str, deployment: str) -> Vec<str> needs { std.sys.Fs } fails { adamite.run.Problem } {
+    let path = real_path(mount, "$STATEROOT/deploy/$deployment/etc/passwd", false)?
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(passwd) = text else { fail problem(CHANGED) }
+    parse_accounts(passwd)
+}
+
+/// The name, the IDs and the home of each account that has one.
+pub fn parse_accounts(passwd: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in passwd.lines() {
+        let f = line.split(":")
+        if f.len() != 7 || !(f[5].starts_with("/var/home/") || f[5].starts_with("/home/")) { continue }
+        found.push("${f[0]}:${f[2]}:${f[3]}:${f[5]}")
+    }
+    found
+}
+
+/// OSTree can invoke bootloader helpers. Keeps the live host read-only, doesn't expose block devices, and
+/// protects the shared home tree even from incidental labeling during the deployment.
+priv fn sandbox(mount: str, dir: str, image: str, program: str, args: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let home = "$mount/$HOME"
+    let all: Vec<str> = [
+        "--die-with-parent", "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        "--ro-bind", "/sys", "/sys", "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind", mount.clone(), mount.clone(),
+        "--ro-bind", home.clone(), home, "--bind", dir.clone(), dir.clone(),
+    ]
+    if !image.is_empty() { for arg in ["--ro-bind", image.clone(), image.clone()] { all.push(arg.clone()) } }
+    all.push("--")
+    all.push(program.clone())
+    for arg in args { all.push(arg.clone()) }
+    adamite.run.command("bwrap", all, .None)?
+}

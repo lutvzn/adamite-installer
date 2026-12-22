@@ -1,0 +1,93 @@
+/// The keyboard layouts and time zones to choose from, read from the files the system has for them.
+/// A port of ../src/lists.rs.
+namespace adamite.lists
+
+/// Something to choose: what is saved, and what people see.
+@derive(Eq, Show)
+pub struct Item { pub id: str, pub name: str }
+
+/// A choice in two steps: a layout and its variants, or a region and its cities.
+@derive(Eq, Show)
+pub struct Group { pub item: Item, pub items: Vec<Item> }
+
+priv fn by_name(a: Item, b: Item) -> Ordering { std.text.cmp(a.name, b.name) }
+
+pub fn layouts() -> Vec<Group> needs { std.sys.Fs } {
+    parse_layouts(std.sys.Fs.read_text("/usr/share/X11/xkb/rules/evdev.lst") ?? "")
+}
+
+/// Falls back to US, which every system has, so there's always something to choose.
+pub fn parse_layouts(list: str) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    let places: Map<str, u64> = Map.new()
+    let section = ""
+    for line in list.lines() {
+        if line.starts_with("!") {
+            section = std.text.strip_prefix(line, "!") ?? ""
+            section = section.trim()
+            continue
+        }
+        let line = line.trim()
+        let space = std.text.find_byte_from(line, 0) { b => b == ' ' || b == '\t' }
+        let .Some(at) = space else { continue }
+        let id: str = line[0..at]
+        let name = line[at..line.len()].trim()
+        if section == "layout" && id != "custom" {
+            places.insert(id.clone(), groups.len())
+            groups.push(Group { item: Item { id: id.clone(), name: name.clone() }, items: [Item { id: "", name: "Standard" }] })
+        } else if section == "variant" {
+            let colon = name.find(": ") ?? name.len()
+            if colon == name.len() { continue }
+            let layout: str = name[0..colon]
+            let about: str = name[colon + 2..name.len()]
+            if places.lookup(layout) is .Some(i) { groups[i].items.push(Item { id: id.clone(), name: about.clone() }) }
+        }
+    }
+    if groups.is_empty() {
+        groups.push(Group {
+            item: Item { id: "us", name: "English (US)" }, items: [Item { id: "", name: "Standard" }],
+        })
+    }
+    groups.sort_by { a, b => by_name(a.item, b.item) }
+    groups
+}
+
+pub fn time_zones() -> Vec<Group> needs { std.sys.Fs } {
+    parse_time_zones(
+        std.sys.Fs.read_text("/usr/share/zoneinfo/zone.tab") ?? "",
+        std.sys.Fs.read_text("/usr/share/zoneinfo/iso3166.tab") ?? "",
+    )
+}
+
+/// `zone.tab`, not the newer `zone1970.tab`: that one leaves out cities whose clocks agree with another
+/// country's, so many people wouldn't find their own.
+pub fn parse_time_zones(zones: str, countries: str) -> Vec<Group> {
+    let names: Map<str, str> = Map.new()
+    for line in countries.lines() {
+        let fields = line.split("\t")
+        if !line.starts_with("#") && fields.len() > 1 { names.insert(fields[0].clone(), fields[1].clone()) }
+    }
+    let groups: Vec<Group> = []
+    let places: Map<str, u64> = Map.new()
+    for line in zones.lines() {
+        let fields = line.split("\t")
+        if line.starts_with("#") || fields.len() < 3 { continue }
+        let zone = fields[2].clone()
+        let parts = zone.split("/")
+        if parts.len() < 2 { continue }
+        let area = parts[0].clone()
+        let city = parts[parts.len() - 1].replace("_", " ")
+        let country = names.lookup(fields[0]) ?? city.clone()
+        let name = if country == city { city } else { "$city, $country" }
+        let at = places.lookup(area) ?? groups.len()
+        if at == groups.len() {
+            places.insert(area.clone(), at)
+            groups.push(Group { item: Item { id: area.clone(), name: area }, items: [] })
+        }
+        groups[at].items.push(Item { id: zone, name })
+    }
+    for group in mut groups { group.items.sort_by { a, b => by_name(a, b) } }
+    groups.sort_by { a, b => by_name(a.item, b.item) }
+    groups.push(Group { item: Item { id: "UTC", name: "UTC" }, items: [Item { id: "UTC", name: "UTC" }] })
+    groups
+}

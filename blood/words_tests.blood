@@ -1,0 +1,37 @@
+/// The tests of ../src/words.rs.
+namespace adamite.words
+
+test "only shows measured downloads" {
+    assert download_words(adamite.progress.Download { done: 0, total: 0, bytes_per_second: .None }).is_none()
+    assert download_words(adamite.progress.Download { done: 11, total: 10, bytes_per_second: .None }).is_none()
+    let .Some(d) = download_words(adamite.progress.Download { done: 100000000, total: 400000000, bytes_per_second: .Some(5000000) }) else { assert false; return }
+    assert d.0 == 0.25 && d.1.contains("25%") && d.1.contains("5.0 MB/s") && d.1.contains("1 min left")
+    let .Some(nearly) = download_words(adamite.progress.Download { done: 9999, total: 10000, bytes_per_second: .Some(0) }) else { assert false; return }
+    assert !nearly.1.contains("100%")
+}
+
+test "pages in order" {
+    let first: Page = .Welcome
+    let last: Page = .Confirm
+    assert first.step(-1).is_none() && first.step(1) == Option<Page>.Some(.Network) && last.step(1).is_none()
+    let space: Page = .Space
+    assert space.step(1) == Option<Page>.Some(.User) && last.step(-1) == Option<Page>.Some(.User)
+    let others: Vec<Page> = [.Installing, .Done, .Failed]
+    for page in others { assert page.step(-1).is_none() && page.step(0).is_none() && page.step(1).is_none() }
+}
+
+fn disk(windows: bool, fstypes: Vec<str>) -> adamite.disk.Disk {
+    let parts: Vec<adamite.disk.Part> = []
+    for f in fstypes { parts.push(adamite.disk.Part { number: 1, start: 0, size: 0, fstype: f.clone(), kind: "", label: "" }) }
+    adamite.disk.Disk { seq: 1, size: 0, model: "", serial: "", kind: .Internal, partitions: fstypes.len(), windows, parts }
+}
+
+test "says what's on a disk" {
+    assert contents(disk(false, [])) == "Empty"
+    assert contents(disk(false, ["vfat", "swap"])) == "Has 2 partitions on it"
+    assert contents(disk(true, ["vfat", "ntfs"])) == "Has Windows on it"
+    assert contents(disk(false, ["vfat", "btrfs"])) == "Has Linux on it"
+    assert contents(disk(true, ["ntfs", "ext4", "crypto_LUKS"])) == "Has Windows, Linux and an encrypted partition on it"
+    let named = adamite.disk.Disk { size: 512110190592, serial: "ABCé123456", ..disk(false, []) }
+    assert describe(named) == "Disk without a name, 512 GB, internal, serial number …123456"
+}

@@ -1,0 +1,124 @@
+/// The tests of ../src/beside.rs.
+namespace adamite.beside
+
+const M: u64 = 1048576
+
+fn part(number: u32, start_mib: u64, size_mib: u64, fstype: str, kind: str) -> adamite.disk.Part {
+    adamite.disk.Part {
+        number, start: start_mib * M, size: size_mib * M, fstype: fstype.clone(), kind: kind.clone(), label: "",
+    }
+}
+
+/// Windows 11 as it comes: EFI, reserved, C: and recovery at the end.
+fn windows(disk_gb: u64, c_mib: u64) -> adamite.disk.Disk {
+    let size = disk_gb * GB
+    adamite.disk.Disk {
+        seq: 1, size, model: "", serial: "", kind: .Internal, partitions: 4, windows: true,
+        parts: [
+            part(1, 1, 100, "vfat", "EFI System"), part(2, 101, 16, "", "Microsoft reserved"),
+            part(3, 117, c_mib, "ntfs", "Microsoft basic data"),
+            part(4, size / M - 1 - 1024, 1024, "ntfs", "Windows recovery environment"),
+        ],
+    }
+}
+
+/// Why there's no room.
+fn refusal(disk: adamite.disk.Disk, min: Result<u64, adamite.run.Problem>) -> str {
+    try {
+        let _ = rooms(disk, { _ => min.clone() }, { _ => Option<str>.None })?
+        ""
+    } catch { adamite.run.Problem { why } => why }
+}
+
+test "makes Windows smaller" {
+    let disk = windows(512, 512 * GB / M - 117 - 1 - 1024)
+    let ways = rooms(disk, { p => if p.number == 3 { .Ok(60 * GB) } else { .Ok(0) } }, { _ => Option<str>.None })?
+    let max = ways[0].clone()
+    assert max.next_to == Option<str>.Some("Windows") && max.size / GB == 430
+    // Never less than 32 GB or more than there's room for.
+    let all: Vec<(u64, u64)> = [(1, 32), (32, 32), (128, 128), (430, 430), (999, 430)]
+    for one in all {
+        let way = sized(disk, max, one.0 * GB)
+        assert way.size / GB == one.1
+        let .Some(s) = way.shrink else { assert false; return }
+        assert s.number == 3 && way.esp == 1
+        // Windows keeps what it uses and more, Adamite starts where Windows ends, and ends where recovery starts.
+        assert s.size >= 80 * GB
+        assert disk.parts[2].start + s.size == way.start
+        assert way.start + way.size == disk.parts[3].start
+        assert way.start % M == 0 && way.size % M == 0
+    }
+}
+
+test "uses free space without asking Windows" {
+    // C: left 200 GB free.
+    let disk = windows(512, 250 * GB / M)
+    let asked: u64 = 0
+    let ways = rooms(disk, { _ => { asked += 1; .Ok(0) } }, { _ => Option<str>.None })?
+    assert asked == 0
+    let max = ways[0].clone()
+    assert max.shrink.is_none() && max.start == disk.parts[2].start + disk.parts[2].size && max.size > 200 * GB
+    let less = sized(disk, max, 64 * GB)
+    assert less.start == max.start && less.size / M == 64 * GB / M
+}
+
+test "finds Linux next to Windows" {
+    // A Windows that uses most of its partition, and Ubuntu in ext4 after it.
+    let disk = windows(512, 200 * GB / M)
+    disk.parts[3] = adamite.disk.Part {
+        number: 4, start: disk.parts[2].start + disk.parts[2].size, size: 300 * GB, fstype: "ext4",
+        kind: "Linux filesystem", label: "",
+    }
+    let ways = rooms(disk, { p => .Ok(if p.number == 3 { 190 * GB } else { 50 * GB }) }, { p =>
+        if p.number == 4 { Option<str>.Some("Ubuntu 24.04 LTS") } else { .None }
+    })?
+    assert ways.len() == 1 && ways[0].next_to == Option<str>.Some("Ubuntu 24.04 LTS")
+    let keeps = adamite.editor.up(70 * GB)
+    assert ways[0].shrink == Option<Shrink>.Some(Shrink { number: 4, size: keeps })
+    assert disk.parts[3].start + keeps == ways[0].start
+    // Encrypted: a way only once it's unlocked, which `os` says.
+    disk.parts[3].fstype = "crypto_LUKS"
+    assert refusal(disk, .Ok(190 * GB)) != ""
+}
+
+test "says why not" {
+    let full = windows(128, 128 * GB / M - 117 - 1 - 1024)
+    assert refusal(full, .Ok(100 * GB)).contains("Windows has to keep 120 GB")
+    let hibernated = adamite.run.Problem { why: why_not("Windows is hibernated, refused to mount.") }
+    assert refusal(full, .Err(hibernated)).contains("Shift")
+    full.parts[2].fstype = "BitLocker"
+    assert refusal(full, .Ok(0)).contains("BitLocker")
+    let _ = full.parts.remove(0)?
+    assert refusal(full, .Ok(0)).contains("EFI")
+    assert why_not("Run chkdsk /f and please try again").contains("check its disk")
+}
+
+test "follows links inside" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("adamite-nixos")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all("$root/etc")?
+        std.sys.Fs.make_dir_all("$root/nix/store/abc-etc/etc")?
+        std.sys.write_text("$root/nix/store/abc-etc/etc/os-release", "NAME=NixOS\n")?
+        // As NixOS has them: both links absolute, the second one in the middle of the path.
+        std.sys.Fs.symlink("/nix/store/abc-etc/etc", "$root/etc/static")?
+        std.sys.Fs.symlink("/etc/static/os-release", "$root/etc/os-release")?
+        std.sys.Fs.symlink("../etc/os-release", "$root/nix/up")?
+        std.sys.Fs.symlink("loop", "$root/loop")?
+        assert read_inside(root, "etc/os-release") == Option<str>.Some("NAME=NixOS\n")
+        assert read_inside(root, "nix/up") == Option<str>.Some("NAME=NixOS\n")
+        assert read_inside(root, "loop").is_none()
+    }
+}
+
+test "reads os-release" {
+    assert parse_os_release("NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\n") == Option<str>.Some("Arch Linux")
+    assert parse_os_release("NAME=Fedora\n") == Option<str>.Some("Fedora")
+    assert parse_os_release("ID=x\n").is_none()
+}
+
+test "reads ntfsresize" {
+    let said = "Space in use       : 12 MB (0.5%)\nYou might resize at 11264000 bytes or 12 MB (freeing 2136 MB).\n"
+    assert adamite.editor.number_after(said, "You might resize at ") == Option<u64>.Some(11264000)
+}

@@ -1,0 +1,111 @@
+/// The tests of ../src/install.rs.
+namespace adamite.install
+
+test "adds home without overriding existing mounts" {
+    let existing = "# disk mounts\nUUID=123 /boot ext4 defaults 0 2"
+    let added = "UUID=456 /var/home btrfs subvolid=256 0 0\n"
+    assert adamite.home.add_mount(existing, added)? == "$existing\n$added" && adamite.home.add_mount("", added)? == added
+    for bad in [added.clone(), "UUID=123 /home ext4 defaults 0 2\n"] {
+        let refused = try adamite.home.add_mount(bad, added)
+        assert refused.is_err()
+    }
+    assert adamite.home.add_mount("# $added", added)?.ends_with(added)
+}
+
+test "makes recovery keys" {
+    provide { std.sys.Host } {
+        let key = recovery_key()?
+        let groups = key.split("-")
+        assert groups.len() == 8 && key != recovery_key()?
+        for group in groups {
+            assert group.len() == 8
+            for i in 0..8u64 { assert "cbdefghijklnrtuv".contains(group[i..i + 1]) }
+        }
+    }
+    let args = beside_args(adamite.source.DOWNLOAD, "1234")
+    assert args[args.len() - 1] == TARGET && args.contains("rd.luks.uuid=1234")
+    assert !std.text.join(beside_args(adamite.source.DOWNLOAD, ""), " ").contains("luks")
+}
+
+test "finds other systems" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("adamite-efi")?
+        defer dir.close()?
+        let efi = dir.path().clone()
+        for file in [
+            "Microsoft/Boot/bootmgfw.efi", "ubuntu/shimx64.efi", "arch/grubx64.efi", "fedora/shimx64.efi", "Boot/bootx64.efi",
+            "empty/readme.txt", "opensuse/grub.efi", "opensuse/shim.efi", "systemd/systemd-bootx64.efi", "limine/BOOTX64.EFI",
+        ] {
+            let end = std.text.strip_suffix(file, file.split("/")[file.split("/").len() - 1]) ?? ""
+            std.sys.Fs.make_dir_all("$efi/EFI/$end")?
+            std.sys.write_text("$efi/EFI/$file", "")?
+        }
+        let menu = other_systems(efi, "AB12-CD34", "")
+        let with_fedora = other_systems(efi, "AB12-CD34", "Bazzite")
+        assert with_fedora.contains("menuentry 'Bazzite' {") && with_fedora.contains("chainloader /EFI/fedora/shimx64.efi")
+        let titles: Vec<str> = []
+        for line in menu.lines() { if line.starts_with("menuentry") { titles.push(line.clone()) } }
+        assert titles == [
+            "menuentry 'Arch' {", "menuentry 'Limine' {", "menuentry 'Linux' {", "menuentry 'Ubuntu' {",
+            "menuentry 'Windows' {", "menuentry 'openSUSE' {",
+        ]
+        assert menu.contains("chainloader /EFI/opensuse/shim.efi") && menu.contains("chainloader /EFI/systemd/systemd-bootx64.efi")
+        assert menu.contains("chainloader /EFI/ubuntu/shimx64.efi") && menu.starts_with("set timeout_style=menu")
+        assert menu.contains("search --no-floppy --fs-uuid --set=root AB12-CD34")
+        assert other_systems("/nonexistent", "x", "") == ""
+    }
+}
+
+test "exact bootc arguments" {
+    for one in [adamite.source.DOWNLOAD, "oci:/run/adamite-live-image:adamite"] {
+        assert std.text.join(bootc_args("/dev/disk/by-diskseq/4", one), " ")
+            == "install to-disk --wipe --filesystem btrfs --source-imgref $one --target-imgref ghcr.io/adamitelinux/adamite:latest --skip-fetch-check /dev/disk/by-diskseq/4"
+    }
+}
+
+test "keyboard file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("adamite-keymaps")?
+        defer dir.close()?
+        let maps = dir.path().clone()
+        std.sys.write_text("$maps/br.map.gz", "")?
+        std.sys.write_text("$maps/us-intl.map.gz", "")?
+        assert vconsole("br", "", maps) == "KEYMAP=br\nXKBLAYOUT=br\n"
+        assert vconsole("us", "intl", maps) == "KEYMAP=us-intl\nXKBLAYOUT=us\nXKBVARIANT=intl\n"
+        assert vconsole("ru", "", maps) == "XKBLAYOUT=ru\n"
+    }
+}
+
+test "refuses bad choices" {
+    assert check_hostname("my-ally2").is_none()
+    for bad in ["", "-x", "x-", "My PC", "a.b", "x\ny", std.text.repeat("a", 64)] { assert check_hostname(bad).is_some() }
+    assert is_layout("br", "") && is_layout("us", "dvorak-alt-intl")
+    assert !is_layout("", "") && !is_layout("us\nKEYMAP=x", "") && !is_layout("us", "../x")
+    provide { std.sys.Host } {
+        assert is_time_zone("UTC")
+        for bad in ["", "Nowhere/Town", "/etc/passwd", "../../../etc/passwd", "America"] { assert !is_time_zone(bad) }
+    }
+}
+
+test "finds the only system" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("adamite-target")?
+        defer dir.close()?
+        let target = dir.path().clone()
+        let folder = "$target/ostree/deploy/default/deploy"
+        assert (try deployment(target)).is_err()
+        std.sys.Fs.make_dir_all("$folder/abc.0")?
+        std.sys.write_text("$folder/abc.0.origin", "")?
+        assert deployment(target)? == "$folder/abc.0"
+        std.sys.Fs.create_dir("$folder/def.0")?
+        assert (try deployment(target)).is_err()
+    }
+}
+
+/// export.blood looks for these exact words in the log.
+test "names the steps and sources as the diagnostics do" {
+    let step: adamite.recovery.Step = .MakingRoom
+    let source: adamite.source.Source = .ThisStick
+    assert "Failure stage: ${step.name()}" == "Failure stage: MakingRoom" && "Installation source: ${source.name()}" == "Installation source: ThisStick"
+    assert adamite.export.sanitize("Failure stage: ${step.name()}\n", false).ends_with("Failure stage: MakingRoom\n")
+}

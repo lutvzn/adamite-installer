@@ -1,0 +1,44 @@
+/// The tests of ../src/user.rs.
+namespace adamite.user
+
+const TAKEN: str = "root\nwheel\nlinuxbrew\n"
+
+fn user(full_name: str, password: str, uid: u32, gid: u32) -> User {
+    User { full_name: full_name.clone(), name: "ana", password: password.clone(), uid, gid }
+}
+
+test "usernames" {
+    let long = std.text.repeat("a", 32)
+    for good in ["ana", "a", "_x", "ana-souza_2", long] { assert check_name(good, TAKEN).is_none() }
+    let longer = std.text.repeat("a", 33)
+    for bad in ["", "Ana", "2ana", "-ana", "ana souza", "ana:x", "ana\n", "josé", "../x", "root", "wheel",
+        "linuxbrew", "nixbld-4", longer] {
+        assert check_name(bad, TAKEN).is_some()
+    }
+}
+
+test "suggestions" {
+    let all: Vec<(str, str)> = [
+        ("Ana Souza", "ana"), ("  José  da Silva", "jose"), ("O'Neil", "oneil"), ("", ""), ("李", ""),
+        ("Nguyễn", "nguyen"), ("Łukasz", "ukasz"),
+    ]
+    for one in all { assert suggest_name(one.0) == one.1 }
+}
+
+test "names and passwords" {
+    assert user("Ana Müller-Souza", "pass: wörd", 1000, 1000).check(TAKEN).is_none()
+    assert user("", "x", 1000, 1000).check(TAKEN).is_none()
+    assert user("Ana:0:0", "x", 1000, 1000).check(TAKEN).is_some()
+    assert user("Ana\nroot", "x", 1000, 1000).check(TAKEN).is_some()
+    assert user("Ana", "", 1000, 1000).check(TAKEN).is_some()
+    assert user("Ana", "x\nroot:y", 1000, 1000).check(TAKEN).is_some()
+}
+
+test "ids" {
+    let all: Vec<(str, u32)> = [("1000", 1000), ("60000", 60000), ("", 0), ("+1000", 0), ("10 00", 0), ("99999999999", 0)]
+    for one in all { assert parse_id(one.0) == one.1 }
+    assert user("", "x", 1000, 60000).check(TAKEN).is_none()
+    assert user("", "x", 999, 1000).check(TAKEN) == Option<str>.Some(BAD_UID)
+    assert user("", "x", 1000, 60001).check(TAKEN) == Option<str>.Some(BAD_GID)
+    assert user("", "x", 0, 1000).check(TAKEN) == Option<str>.Some(BAD_UID)
+}

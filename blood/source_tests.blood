@@ -1,0 +1,58 @@
+/// The tests of ../src/source.rs.
+namespace adamite.source
+
+test "checks the platform and pins only a valid digest" {
+    let digest = "sha256:${std.text.repeat("a", 64)}"
+    let good = pin_download("linux amd64 $digest 20 30\n")?
+    assert good.0 == "docker://ghcr.io/adamitelinux/adamite@$digest" && good.1 == 50
+    for bad in [
+        "", "linux arm64 $digest 10", "windows amd64 $digest 10", "linux amd64 $digest", "linux amd64 $digest 18446744073709551615 1",
+        "linux amd64 $digest extra", "linux amd64 sha256:${std.text.repeat("A", 64)}", "linux amd64 sha256:../manifest",
+    ] {
+        let refused = try pin_download(bad)
+        assert refused.is_err()
+    }
+}
+
+/// Puts it where its checksum says, and describes it.
+fn write_blob(dir: str, data: str, kind: str, more: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, adamite.run.Problem } {
+    std.sys.write_text("$dir/blob", data)?
+    let hex = checksum("$dir/blob")?
+    std.sys.Fs.rename("$dir/blob", "$dir/blobs/sha256/$hex")?
+    "{\"digest\":\"sha256:$hex\",\"size\":${data.len()},\"mediaType\":\"$kind\"$more}"
+}
+
+fn why(dir: str, tag: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    try { check_layout(dir, tag)?; "" } catch { adamite.run.Problem { why } => why }
+}
+
+test "checks packed metadata and referenced blobs" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("adamite-source")?
+        defer temp.close()?
+        let dir = temp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/blobs/sha256")?
+        let name = ",\"annotations\":{\"org.opencontainers.image.ref.name\":\"adamite\"}"
+        let layer = write_blob(dir, "layer", LAYER, "")?
+        let config = write_blob(dir, "{\"os\":\"linux\",\"architecture\":\"amd64\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:${std.text.repeat("1", 64)}\"]}}", CONFIG, "")?
+        let entry = write_blob(dir, "{\"schemaVersion\":2,\"mediaType\":\"$MANIFEST\",\"config\":$config,\"layers\":[$layer]}", MANIFEST, name)?
+        let index = "{\"schemaVersion\":2,\"manifests\":[$entry]}"
+        std.sys.write_text("$dir/index.json", index)?
+        assert why(dir, "adamite") != ""
+        std.sys.write_text("$dir/oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}")?
+        assert why(dir, "adamite") == "" && why(dir, "other-tag") != ""
+        // Older installer ISOs have gzip layers and omit the optional manifest mediaType.
+        let old = write_blob(dir, "{\"schemaVersion\":2,\"config\":$config,\"layers\":[${layer.replace(LAYER, OLD_LAYER)}]}", MANIFEST, name)?
+        std.sys.write_text("$dir/index.json", "{\"schemaVersion\":2,\"manifests\":[$old]}")?
+        assert why(dir, "adamite") == ""
+        let path = "$dir/blobs/sha256/${layer[18..82]}"
+        std.sys.write_text(path, "other")?
+        assert why(dir, "adamite").contains("checksum")
+        std.sys.write_text(path, "bad")?
+        assert why(dir, "adamite").contains("wrong size")
+        std.sys.Fs.remove(path)?
+        assert why(dir, "adamite") != ""
+        std.sys.write_text("$dir/index.json", index.replace(entry[11..82], "sha256:../../wrong"))?
+        assert why(dir, "adamite") == "Invalid OCI blob digest."
+    }
+}

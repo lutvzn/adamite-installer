@@ -1,0 +1,164 @@
+/// Checks the installation source while the target disk is still untouched. A port of ../src/source.rs.
+namespace adamite.source
+
+pub const DOWNLOAD: str = "docker://ghcr.io/adamitelinux/adamite:latest"
+/// Packs the live system the ISO starts, which is Adamite's image, into PACKED. Comes with the image.
+const PACK: str = "/usr/libexec/adamite-live-image"
+const PACKED: str = "/run/adamite-live-image"
+pub const ISO_IMAGE: str = "/run/install/repo/adamite"
+
+const MANIFEST: str = "application/vnd.oci.image.manifest.v1+json"
+const CONFIG: str = "application/vnd.oci.image.config.v1+json"
+const LAYER: str = "application/vnd.oci.image.layer.v1.tar+zstd"
+const OLD_LAYER: str = "application/vnd.oci.image.layer.v1.tar+gzip"
+
+/// Where the installed Adamite comes from.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// The newest image, downloaded while installing.
+    Download
+    /// The live system on the USB stick. Works offline, but is experimental.
+    ThisStick
+}
+
+pub fn Source.name(s: Source) -> str { match s { .Download => "Download", .ThisStick => "ThisStick" } }
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+pub fn can_pack() -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists(PACK) ?? false) && (std.sys.Fs.exists("/run/rootfsbase/usr") ?? false)
+}
+
+/// The image's reference. `progress.drop_cache` once bootc has finished reading it. The update reference is
+/// set separately, so it stays on the latest release.
+pub fn prepare(source: Source, report: |adamite.progress.Download| -> ()) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { adamite.run.Problem } {
+    match source {
+        .Download => {
+            let found = download()?
+            adamite.progress.stage(found.0, found.1, report)? ?? found.0.clone()
+        }
+        .ThisStick => prepare_stick() catch {
+            adamite.run.Problem { why } => fail problem("$why Try downloading instead.")
+        }
+    }
+}
+
+pub fn prepare_stick() -> str needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let ready = try {
+        let directory = ISO_IMAGE.clone()
+        if can_pack() {
+            adamite.run.command(PACK, [], .None)?
+            directory = PACKED.clone()
+        }
+        check_layout(directory, "adamite")?
+        "oci:$directory:adamite"
+    }
+    match ready {
+        .Ok(reference) => reference.clone()
+        .Err(e) => fail problem("Adamite couldn't be prepared from this USB stick. (${e.why})")
+    }
+}
+
+priv fn download() -> (str, u64) needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output("skopeo", [
+        "--command-timeout", "25s", "--override-os", "linux", "--override-arch", "amd64", "inspect", "--no-tags",
+        "--format", "{{.Os}} {{.Architecture}} {{.Digest}} {{range .LayersData}}{{.Size}} {{end}}", DOWNLOAD,
+    ])?
+    if !out.ok { fail problem("Adamite couldn't be reached. Check the internet connection and try again.") }
+    pin_download(out.stdout)?
+}
+
+/// The image by its digest, and how many bytes it is.
+pub fn pin_download(result: str) -> (str, u64) fails { adamite.run.Problem } {
+    let fields = std.text.words_views(result)
+    if fields.len() < 3 || fields[0] != "linux" || fields[1] != "amd64" {
+        fail problem("The download didn't contain a Linux image for this device.")
+    }
+    if sha256_hex(fields[2]).is_none() { fail problem("The download returned an invalid image digest.") }
+    // For a multi-platform image skopeo returns the index digest, after checking the selected image.
+    let total: u64 = 0
+    for i in 3..fields.len() {
+        let size = std.num.parse_u64(fields[i]) ?? 0
+        if size == 0 && fields[i] != "0" || size > 9223372036854775807 - total { fail problem("Adamite's download has an invalid size.") }
+        total += size
+    }
+    if total == 0 { fail problem("Adamite's download has an invalid size.") }
+    ("docker://ghcr.io/adamitelinux/adamite@${fields[2]}", total)
+}
+
+pub fn check_layout(directory: str, tag: str) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    if adamite.json.text(json("$directory/oci-layout")?, "imageLayoutVersion") != "1.0.0" { fail problem("Unsupported OCI layout version.") }
+    let index = json("$directory/index.json")?
+    if adamite.json.number(index, "schemaVersion") != Option<u64>.Some(2) { fail problem("Invalid OCI index version.") }
+    let .Some(entries) = adamite.json.items(adamite.json.get(index, "manifests")) else { fail problem("Missing OCI manifests.") }
+    let matching: Vec<std.json.Value> = []
+    for entry in entries {
+        if adamite.json.text(adamite.json.get(entry, "annotations"), "org.opencontainers.image.ref.name") == tag { matching.push(entry.clone()) }
+    }
+    if matching.is_empty() { fail problem("Adamite is missing from the OCI index.") }
+    if matching.len() > 1 || adamite.json.text(matching[0], "mediaType") != MANIFEST { fail problem("Invalid Adamite entry in the OCI index.") }
+
+    let manifest = json(blob(directory, matching[0])?)?
+    let described = adamite.json.get(manifest, "config")
+    if adamite.json.number(manifest, "schemaVersion") != Option<u64>.Some(2)
+        || adamite.json.has(manifest, "mediaType") && adamite.json.text(manifest, "mediaType") != MANIFEST
+        || adamite.json.text(described, "mediaType") != CONFIG { fail problem("Invalid OCI image manifest.") }
+    let layers = adamite.json.items(adamite.json.get(manifest, "layers")) ?? []
+    if layers.is_empty() { fail problem("The OCI image has no layers.") }
+    let config = json(blob(directory, described)?)?
+    if adamite.json.text(config, "os") != "linux" || adamite.json.text(config, "architecture") != "amd64" {
+        fail problem("The USB stick didn't contain a Linux image for this device.")
+    }
+    let rootfs = adamite.json.get(config, "rootfs")
+    let ids = adamite.json.items(adamite.json.get(rootfs, "diff_ids")) ?? []
+    let good = adamite.json.text(rootfs, "type") == "layers" && ids.len() == layers.len()
+    for id in ids { if sha256_hex(id.as_str() ?? "").is_none() { good = false } }
+    if !good { fail problem("Invalid OCI root filesystem configuration.") }
+    for layer in layers {
+        let kind = adamite.json.text(layer, "mediaType")
+        if kind != LAYER && kind != OLD_LAYER { fail problem("Invalid OCI layer type.") }
+        let _ = blob(directory, layer)?
+    }
+}
+
+pub fn sha256_hex(digest: str) -> Option<str> {
+    let hex = std.text.strip_prefix(digest, "sha256:") ?? ""
+    if hex.len() != 64 { return .None }
+    for i in 0..64u64 {
+        let b = hex.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some(hex)
+}
+
+/// Where a described blob is, once its size and checksum are as described.
+priv fn blob(directory: str, descriptor: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let .Some(hex) = sha256_hex(adamite.json.text(descriptor, "digest")) else { fail problem("Invalid OCI blob digest.") }
+    let .Some(size) = adamite.json.number(descriptor, "size") else { fail problem("Invalid OCI blob size.") }
+    let path = "$directory/blobs/sha256/$hex"
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { fail problem("$path: it couldn't be read") }
+    if !(meta.kind is .File) || meta.len != size { fail problem("OCI blob sha256:$hex is missing or has the wrong size.") }
+    if checksum(path)? != hex { fail problem("OCI blob sha256:$hex failed its checksum.") }
+    path
+}
+
+/// Keeps even a multi-gigabyte layer out of the installer's heap.
+pub fn checksum(path: str) -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output("sha256sum", [path.clone()])?
+    if !out.ok || out.stdout.len() < 64 { fail problem("Couldn't check $path.") }
+    out.stdout[0..64].clone()
+}
+
+priv fn json(path: str) -> std.json.Value needs { std.sys.Fs } fails { adamite.run.Problem } {
+    // The packer's metadata is small. Do not read a layer into memory as JSON.
+    let text = try { std.sys.Fs.read_regular_bounded_nofollow(path, 4194304)?.to_str()? } catch {
+        std.sys.IoError { .. } => fail problem("$path: invalid OCI metadata file"),
+        std.Malformed { .. } => fail problem("$path: invalid OCI metadata file"),
+    }
+    let .Some(value) = adamite.json.parse(text) else { fail problem("$path: invalid JSON") }
+    value.clone()
+}
+
+/// Whether installing from the USB stick, without the internet, is possible here.
+pub fn can_install_offline() -> bool needs { std.sys.Fs } { can_pack() || (std.sys.Fs.exists("$ISO_IMAGE/oci-layout") ?? false) }

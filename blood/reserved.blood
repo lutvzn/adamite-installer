@@ -1,0 +1,4 @@
+/// ../data/reserved-names, which a test compares it with: Blood can't include a file.
+namespace adamite.user
+
+pub const RESERVED: str = "adm\naudio\navahi\navahi-autoipd\nbin\nbrewadmin\ncdrom\nceph\ncgred\nchrony\nclevis\nclock\ncockpit-ws\ncolord\ndaemon\ndbus\ndialout\ndip\ndisk\ndockerroot\nempower\netcd\nflatpak\nfloppy\nftp\ngames\ngdm\ngeoclue\nhalt\ninput\nkmem\nkube\nkvm\nlinuxbrew\nlock\nlp\nmail\nman\nmem\nnfsnobody\nnixbld\nnobody\noperator\npassim\npipewire\npolkitd\npower\nprintadmin\nrdma\nrender\nroot\nrpc\nrpcuser\nrtkit\nsgx\nshutdown\nssh_keys\nsshd\nsssd\nsync\nsys\nsystemd-bus-proxy\nsystemd-coredump\nsystemd-journal\nsystemd-network\nsystemd-oom\nsystemd-resolve\nsystemd-timesync\ntape\ntcpdump\ntss\ntty\nunbound\nusers\nutmp\nvideo\nwheel\nwsdd\n"

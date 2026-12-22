@@ -1,0 +1,13 @@
+/// The installer in Blood, to compare with the Rust one. See "Blood port" in ../HANDOFF.md.
+/// It's built inside Blood's own repository, because it needs host.patch: build.sh does that.
+Package {
+    name: "adamite"
+    version: "0.6.0"
+    entry: "adamite.main"
+    ffi: .Some { value: Ffi { symbols: ["ioctl", "mount", "umount2", "syncfs", "eventfd", "open", "close", "read", "write", "poll"] } }
+    deps: [
+        Dep { name: "image" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

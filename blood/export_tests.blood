@@ -1,0 +1,106 @@
+/// The tests of ../src/export.rs.
+namespace adamite.export
+
+fn part(number: u32, fstype: str, parttype: str) -> str {
+    "{\"name\":\"sdb$number\",\"type\":\"part\",\"ro\":false,\"fstype\":\"$fstype\",\"parttype\":\"$parttype\",\"mountpoints\":[null],\"partn\":$number,\"start\":2048,\"maj:min\":\"8:${16 + number}\",\"size\":500000000,\"uuid\":\"1234-ABCD\"}"
+}
+
+fn with_parts(seq: u64, parts: str) -> str {
+    "{\"name\":\"sdb\",\"type\":\"disk\",\"tran\":\"usb\",\"ro\":false,\"disk-seq\":$seq,\"fstype\":null,\"parttype\":null,\"mountpoints\":[null],\"maj:min\":\"8:16\",\"size\":512000000,\"model\":\"Pocket Drive\",\"serial\":\"USB123\",\"children\":$parts}"
+}
+
+fn stick(seq: u64) -> str { with_parts(seq, "[${part(1, "vfat", "0x0C")}]") }
+
+fn select(disks: str) -> Destination fails { adamite.run.Problem } { select_destination("{\"blockdevices\":[$disks]}", 5)? }
+
+fn refuses(disks: str) -> bool { (try select(disks)).is_err() }
+
+test "accepts small partitioned and unpartitioned FAT drives" {
+    let partitioned = select(stick(7))?
+    assert partitioned.path() == "/dev/disk/by-diskseq/7-part1"
+    assert partitioned.description() == "Pocket Drive, 512 MB (USB disk 7, partition 1)\nSerial: USB123"
+    let plain = stick(7).replace("\"fstype\":null", "\"fstype\":\"vfat\"")
+    let whole = select("${plain[0..plain.find(",\"children\"") ?? 0]}}")?
+    assert whole.path() == "/dev/disk/by-diskseq/7" && partitioned != whole
+}
+
+test "refuses other types, mounted, read-only or unverifiable disks" {
+    // The first of each is the disk's own.
+    for change in [
+        ("\"type\":\"disk\"", "\"type\":\"rom\""), ("\"type\":\"disk\"", "\"type\":\"loop\""), ("\"usb\"", "\"nvme\""),
+        ("\"usb\"", "null"), ("\"fstype\":null", "\"fstype\":\"iso9660\""), ("\"fstype\":null", "\"fstype\":\"udf\""),
+        ("\"mountpoints\":[null],\"maj:min\":\"8:16\"", "\"mountpoints\":[null,\"/run/initramfs/live\"],\"maj:min\":\"8:16\""),
+        ("\"mountpoints\":[null],\"maj:min\":\"8:16\"", "\"mountpoints\":[\"[SWAP]\"],\"maj:min\":\"8:16\""),
+        ("\"mountpoints\":[null],\"maj:min\":\"8:16\"", "\"mountpoints\":null,\"maj:min\":\"8:16\""),
+        ("\"ro\":false,\"disk-seq\"", "\"ro\":true,\"disk-seq\""), ("\"ro\":false,\"disk-seq\"", "\"ro\":null,\"disk-seq\""),
+        ("\"disk-seq\":7", "\"disk-seq\":5"), ("\"disk-seq\":7", "\"disk-seq\":null"), ("\"8:16\"", "null"),
+    ] {
+        let changed = stick(7).replace(change.0, change.1)
+        assert changed != stick(7) && refuses(changed)
+    }
+    assert refuses(with_parts(7, "{}"))
+    let empty = try select_destination("{}", 5)
+    assert empty.is_err()
+}
+
+test "refuses EFI, ISO, read-only and active partitions" {
+    let good = part(1, "vfat", "0xc")
+    assert !refuses(with_parts(7, "[$good]"))
+    for change in [
+        ("\"0xc\"", "\"0xef\""), ("\"0xc\"", "\"C12A7328-F81F-11D2-BA4B-00A0C93EC93B\""), ("\"0xc\"", "null"),
+        ("\"0xc\"", "\"unknown\""), ("\"ro\":false", "\"ro\":true"), ("[null]", "[\"/mnt\"]"), ("[null]", "null"),
+        ("\"vfat\"", "\"iso9660\""), ("\"partn\":1", "\"partn\":null"), ("\"partn\":1", "\"partn\":0"),
+        ("\"start\":2048", "\"start\":null"), ("\"partn\":1", "\"partn\":1,\"children\":[{\"type\":\"crypt\"}]"),
+    ] {
+        let changed = good.replace(change.0, change.1)
+        assert changed != good && refuses(with_parts(7, "[$changed]"))
+    }
+    assert refuses(with_parts(7, "[$good,${part(2, "vfat", "0xef")}]"))
+    assert refuses(with_parts(7, "[$good,${part(2, "iso9660", "0x83")}]"))
+    assert !refuses(with_parts(7, "[$good,${part(2, "ext4", "0x83")}]"))
+    assert refuses(with_parts(7, "[$good,${part(2, "ext4", "0x83").replace("[null]", "[\"/mnt\"]")}]"))
+}
+
+test "refuses ambiguous destinations" {
+    assert refuses("${stick(7)},${stick(8)}")
+    let two = with_parts(7, "[${part(1, "vfat", "0xc")},${part(2, "vfat", "0x1")}]")
+    assert refuses(two) && refuses("$two,${stick(8)}") && !refuses("${stick(5)},${stick(8)}")
+}
+
+test "detects replug and reformat after confirmation" {
+    let confirmed = select(stick(7))?
+    assert confirmed == select(stick(7))? && confirmed != select(stick(8))?
+    assert confirmed != select(stick(7).replace("1234-ABCD", "4321-DCBA"))?
+    let odd = select(stick(7).replace("Pocket Drive", "Pocket\\u202e\\nDrive"))?
+    assert odd.description().starts_with("PocketDrive,")
+}
+
+test "refuses a second mount of the volume" {
+    let path = "/run/adamite-export-abc123/usb"
+    let own = "10 9 8:17 / $path ro - vfat /dev/sdb1 ro\n"
+    assert only_mount(own, path) && !only_mount(own, "/other")
+    assert !only_mount("${own}11 9 8:17 / /elsewhere ro - vfat /dev/sdb1 ro\n", path)
+}
+
+test "sanitizing outputs only fixed text" {
+    let log = "> fake supersecret\n> bootc --url https://user:secret@example.com\n> chroot /run/adamite-target chpasswd\nstderr: SERIAL-123\nerror: /home/secret: Input/output error\nFailure stage: Copying\nFAILED: /home/person/fake-password\n> cryptsetup\tfoo\n> cryptsetup luksFormat --key-file=/some/path\n> bootc-other program\n"
+    assert sanitize(log, false) == "Adamite installer 0.6.0 diagnostics\nSource, commands and known errors only.\nbootc\nchroot\nInput/output error\nFailure stage: Copying\nInstaller reported a failure\ncryptsetup\n"
+}
+
+test "diagnostics keep recent events and skip partial lines" {
+    let summary = sanitize("> chroot\n${std.text.repeat("> bootc x\n", EVENTS + 1)}FAILED: something private\n", true)
+    assert summary.contains("Some events omitted.") && summary.ends_with("Installer reported a failure\n")
+    assert summary.split("bootc\n").len() == EVENTS && !summary.contains("chroot")
+    assert sanitize("> chroot\n", true).contains("No recognized events.")
+}
+
+test "never replaces an export" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.test.TempDir.with_prefix("adamite-export")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        assert write_export(root, "key", "one")? == "key.txt" && write_export(root, "key", "two")? == "key-2.txt"
+        assert std.sys.Fs.read_text("$root/key.txt")? == "one" && std.sys.Fs.read_text("$root/key-2.txt")? == "two"
+        assert std.sys.Fs.lstat("$root/key.txt")?.mode & 0o777 == 0o600
+    }
+}

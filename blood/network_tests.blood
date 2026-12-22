@@ -1,0 +1,69 @@
+/// The tests of ../src/network.rs.
+namespace adamite.network
+
+const UUID: str = "01234567-89ab-cdef-0123-456789abcdef"
+const OTHER: str = "76543210-ab89-fedc-3210-fedcba987654"
+
+fn fixture() -> str {
+    "[connection]\nid=Example\nuuid=$UUID\ntype=wifi\nautoconnect=false\n[wifi]\nssid=Example\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=fake-password\n[ipv4]\nmethod=auto\n"
+}
+
+test "terse lines" {
+    let wifis = parse_wifis("Home\\:5G:30:WPA2\nCafe:40:\nHome\\:5G:80:WPA2\n:90:WPA2\nBack\\\\slash:55:--\n")
+    assert wifis == [
+        Wifi { name: "Home:5G", signal: 80, secured: true }, Wifi { name: "Back\\slash", signal: 55, secured: false },
+        Wifi { name: "Cafe", signal: 40, secured: false },
+    ]
+    assert fields("a\\") == ["a"] && fields("") == [""] && fields("Café\\:é:") == ["Café:é", ""]
+}
+
+test "only activated wifi rows and supported keyfile paths" {
+    let active = "$OTHER:802-3-ethernet:activated:/etc/$CONNECTIONS/Wired.nmconnection\n$OTHER:wifi:activating:/etc/$CONNECTIONS/Connecting.nmconnection\ninvalid:wifi:activated:/etc/$CONNECTIONS/Invalid.nmconnection\n$UUID:802-11-wireless:activated:/run/$CONNECTIONS/Home\\:5G.nmconnection\n"
+    let file = "/run/$CONNECTIONS/Home:5G.nmconnection"
+    let rows = active_wifi_rows(active)
+    assert rows.len() == 1 && rows[0].0 == UUID && rows[0].1 == file
+    assert storage(file) == Option<str>.Some("/run")
+    assert storage("/etc/$CONNECTIONS/Home") == Option<str>.Some("/etc")
+    assert storage("/etc/$CONNECTIONS/../Home").is_none() && storage("/tmp/Home.nmconnection").is_none()
+}
+
+test "keyfile conversion keeps settings and checks identity" {
+    let source = "${fixture()}[.nmmeta]\nshadowed-storage=/run/unused\n"
+    let expected = fixture().replace("autoconnect=false\n", "").replace("[connection]\n", "[connection]\nautoconnect=true\n")
+    assert autoconnect_keyfile(source, UUID) == Option<str>.Some(expected)
+    assert autoconnect_keyfile(source, OTHER).is_none()
+    assert autoconnect_keyfile(source.replace("type=wifi", "type=ethernet"), UUID).is_none()
+    assert autoconnect_keyfile("${source}volatile=true\n", UUID).is_none()
+}
+
+test "install is private and never overwrites" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("adamite-network")?
+        defer dir.close()?
+        let root = "${dir.path()}/one"
+        let other = "${dir.path()}/two"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(other, 0o700)?
+        let owner = std.os.current_euid() ?? 0
+        let keyfile = autoconnect_keyfile(fixture(), UUID) ?? ""
+        let p = Profile { uuid: UUID, keyfile: keyfile.clone() }
+        install(p, root)?
+        let folder = "$root/etc/$CONNECTIONS"
+        let file = "$folder/adamite-$UUID.nmconnection"
+        assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600
+        assert read_keyfile(file, owner) == Option<str>.Some(keyfile.clone())
+        assert read_keyfile(file, owner + 1).is_none()
+        let again = try install(p, root)
+        assert again.is_err() && std.sys.Fs.list(folder)?.len() == 1
+        assert std.sys.Fs.read_text(file)? == keyfile
+        std.sys.Fs.symlink(file, "$folder/alias")?
+        assert read_keyfile("$folder/alias", owner).is_none()
+        // Everyone can read this one.
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/public"), .CreateNew, 0o644)?)?
+        assert read_keyfile("$folder/public", owner).is_none()
+        // A linked etc could lead anywhere.
+        std.sys.Fs.symlink("$root/etc", "$other/etc")?
+        let linked = try install(p, other)
+        assert linked.is_err() && std.sys.Fs.list(folder)?.len() == 3
+    }
+}

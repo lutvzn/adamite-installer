@@ -1,0 +1,175 @@
+/// Controllers, read straight from the kernel, because Wayland has no events for them. A port of ../src/pad.rs.
+namespace adamite.pad
+
+/// What was pressed, by its place on an Xbox controller.
+@derive(Copy, Eq, Show, Hash)
+pub enum Button {
+    Up, Down, Left, Right, Lt, Rt, Lb, Rb, X, Y, A, B, View, Menu
+    /// None of them: one was let go.
+    Released
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Press(Button)
+    /// The first one came, or the last one went.
+    Connected(bool)
+}
+
+const KEY: u16 = 1
+const AXIS: u16 = 3
+/// BTN_SOUTH and BTN_TL2.
+const SOUTH: u16 = 0x130
+const TRIGGER: u16 = 0x138
+/// `struct input_event`: 16 bytes of time, then the type, the code and the value.
+pub const EVENT: u64 = 24
+
+/// What an axis goes between.
+@derive(Copy)
+pub struct Range { pub low: i32, pub high: i32 }
+
+pub struct Pad {
+    /// The axes of the left and right trigger. Some controllers have buttons for them instead.
+    triggers: Vec<u16>
+    down: Vec<bool>
+    /// Sony's controllers name these two by their place, and the others by the letter on them.
+    swapped: bool
+    /// The lowest and highest value of the left stick, sideways and up and down.
+    pub range: Vec<Range>
+    /// Where the left stick is, from -1 to 1, and the direction that counts as.
+    x: f64
+    y: f64
+    tilt: Button
+}
+
+/// Knows a controller by what the kernel says about it in /sys.
+pub fn Pad.new(keys: str, axes: str, vendor: str) -> Option<Pad> {
+    if !has(keys, SOUTH) { return .None }
+    let triggers: Vec<u16> = []
+    if has(keys, TRIGGER) {
+        // They're buttons.
+    } else if has(axes, 9) && has(axes, 10) {
+        // The gas and the brake, over Bluetooth. Then 2 and 5 are the right stick.
+        triggers = [10, 9]
+    } else if has(axes, 2) && has(axes, 5) && has(axes, 3) {
+        triggers = [2, 5]
+    }
+    .Some(Pad { triggers, down: [false, false], swapped: vendor.trim() == "054c", range: [], x: 0.0, y: 0.0, tilt: .Released })
+}
+
+priv fn abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+/// The left stick as a D-pad. It has to go far to count, and stays that way until it's nearly back.
+priv fn Pad.stick(mut p: Pad, axis: u64, value: i32) -> Option<Button> {
+    if p.range.len() != 2 { return .None }
+    let low = p.range[axis].low.to_f64()
+    let high = p.range[axis].high.to_f64()
+    let at = (2.0 * value.to_f64() - low - high) / (high - low)
+    if axis == 0 { p.x = at } else { p.y = at }
+    let far = match p.tilt { .Up => -p.y, .Left => -p.x, .Down => p.y, .Right => p.x, _ => 0.0 }
+    if far > 0.4 { return .None }
+    let new: Button = .Released
+    if abs(p.x) >= 0.6 || abs(p.y) >= 0.6 {
+        new = if abs(p.x) > abs(p.y) { if p.x < 0.0 { .Left } else { .Right } } else if p.y < 0.0 { .Up } else { .Down }
+    }
+    if new == p.tilt { return .None }
+    p.tilt = new
+    .Some(new)
+}
+
+pub fn Pad.press(mut p: Pad, kind: u16, code: u16, value: i32) -> Option<Button> {
+    if kind == AXIS {
+        for i in 0..p.triggers.len() {
+            if p.triggers[i] != code { continue }
+            // Full is 255 for some and 1023 or more for others. It has to come back a bit before the next press.
+            let least: i32 = if p.down[i] { 50 } else { 100 }
+            let down = value > least
+            if down == p.down[i] { return .None }
+            p.down[i] = down
+            return .Some(if !down { .Released } else if i == 0 { .Lt } else { .Rt })
+        }
+        if code == 0 { return p.stick(0, value) }
+        if code == 1 { return p.stick(1, value) }
+        if code == 0x10 { return .Some(if value < 0 { .Left } else if value > 0 { .Right } else { .Released }) }
+        if code == 0x11 { return .Some(if value < 0 { .Up } else if value > 0 { .Down } else { .Released }) }
+        return .None
+    }
+    if kind != KEY { return .None }
+    if value == 0 { return .Some(.Released) }
+    // 2 is a repeat.
+    if value != 1 { return .None }
+    if code == 0x133 || code == 0x134 { return .Some(if (code == 0x134) != p.swapped { .Y } else { .X }) }
+    if code == 0x220 { return .Some(.Up) }
+    if code == 0x221 { return .Some(.Down) }
+    if code == 0x222 { return .Some(.Left) }
+    if code == 0x223 { return .Some(.Right) }
+    if code == TRIGGER { return .Some(.Lt) }
+    if code == 0x139 { return .Some(.Rt) }
+    if code == 0x136 { return .Some(.Lb) }
+    if code == 0x137 { return .Some(.Rb) }
+    if code == 0x13a { return .Some(.View) }
+    if code == 0x13b { return .Some(.Menu) }
+    if code == SOUTH { return .Some(.A) }
+    if code == 0x131 { return .Some(.B) }
+    .None
+}
+
+/// Whether a list of codes from /sys has this one. It's in hexadecimal words of 64 bits, the last one first.
+pub fn has(codes: str, code: u16) -> bool {
+    let words = std.text.words_views(codes)
+    let back = (code / 64).to_u64()
+    if back >= words.len() { return false }
+    let word = std.num.parse_u64_radix(words[words.len() - 1 - back], 16) ?? 0
+    (word >> (code % 64).to_u32()) & 1 == 1
+}
+
+/// The folders of the input devices in /sys, such as event5.
+pub fn devices() -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list("/sys/class/input") ?? [] { if entry.name.starts_with("event") { found.push(entry.name.clone()) } }
+    found
+}
+
+pub fn read(device: str, file: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("/sys/class/input/$device/device/$file") ?? ""
+}
+
+/// Whether there's a touchscreen, and a keyboard with letters.
+pub fn touch_and_keyboard() -> (bool, bool) needs { std.sys.Fs } {
+    let touch = false
+    let keyboard = false
+    for device in devices() {
+        let keys = read(device, "capabilities/key")
+        // INPUT_PROP_DIRECT with BTN_TOUCH, and the A with the space bar.
+        if has(read(device, "properties"), 1) && has(keys, 0x14a) { touch = true }
+        if has(keys, 30) && has(keys, 57) { keyboard = true }
+    }
+    (touch, keyboard)
+}
+
+/// Whether our console is showing, and not a text login.
+pub fn on_screen(ours: str) -> bool needs { std.sys.Fs } {
+    if ours.is_empty() { return true }
+    let shown = std.sys.Fs.read_text("/sys/class/tty/tty0/active") ?? ""
+    shown.trim() == "tty$ours"
+}
+
+/// `struct input_absinfo`: the value, the lowest, the highest, and three more.
+@repr(C) @derive(Copy)
+pub struct Info { pub value: i32, pub low: i32, pub high: i32, pub fuzz: i32, pub flat: i32, pub resolution: i32 }
+
+pub shareable extern service Input {
+    fn axis(fd: i32, request: u64, ...mut info: Info) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+/// The lowest and highest value of the left stick, which only the kernel knows. Every controller differs.
+pub fn ranges(fd: i32) -> Vec<Range> needs { Input } {
+    let found: Vec<Range> = []
+    for axis in 0..2u64 {
+        let info = Info { value: 0, low: 0, high: 0, fuzz: 0, flat: 0, resolution: 0 }
+        // EVIOCGABS
+        let done = try Input.axis(fd, 0x80184540 + axis, mut info)
+        if done.is_ok() && info.low < info.high { found.push(Range { low: info.low, high: info.high }) }
+    }
+    if found.len() == 2 { found } else { [] }
+}

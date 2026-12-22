@@ -1,0 +1,96 @@
+/// bootc 1.17's install commands have no progress fd. Where there's room, fetch the pinned image into
+/// memory first, measuring the compressed bytes as they arrive. A port of ../src/progress.rs.
+namespace adamite.progress
+
+@derive(Copy, Eq, Show)
+pub struct Download { pub done: u64, pub total: u64, pub bytes_per_second: Option<u64> }
+
+/// The image's folder in memory. One installer runs at a time, so its name is fixed.
+const CACHE: str = "/dev/shm/adamite-image"
+const QUARTER: u64 = 250000000
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+/// Leaves 3 GiB for bootc and the live session, and space in tmpfs for metadata.
+priv fn has_room(total: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let info = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    let available: u64 = 0
+    for line in info.lines() {
+        let words = std.text.words_views(line)
+        if words.len() > 1 && words[0] == "MemAvailable:" { available = std.num.parse_u64(words[1]) ?? 0 }
+    }
+    let .Ok(free) = try adamite.run.output("df", ["--block-size=1", "--output=avail", "/dev/shm"]) else { return false }
+    let lines = free.stdout.lines()
+    if !free.ok || lines.len() < 2 { return false }
+    let bytes = std.num.parse_u64(lines[1].trim()) ?? 0
+    available * 1024 >= total + 3221225472 && bytes >= total + 134217728
+}
+
+/// Removes the image. Call it when bootc has finished reading.
+pub fn drop_cache() needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(CACHE) }
+
+/// Returns None to stream directly with bootc on machines with little RAM.
+pub fn stage(source: str, total: u64, report: |Download| -> ()) -> Option<str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { adamite.run.Problem } {
+    drop_cache()
+    if !has_room(total) { return .None }
+    std.sys.Fs.create_dir_mode(CACHE, 0o700) catch {
+        std.sys.IoError { .. } => fail problem("Couldn't prepare space for the download.")
+    }
+    errdefer drop_cache()
+    let reference = "oci:$CACHE:adamite"
+    adamite.run.log("\n> skopeo copy $source")
+    let start = std.sys.Clock.now()
+    let last: u64 = 0
+    let ok = try {
+        let child = std.sys.spawn_io(std.sys.Command {
+            program: "env",
+            args: ["LC_ALL=C.UTF-8", "skopeo", "--command-timeout", "2h", "copy", "--preserve-digests", source.clone(), reference.clone()],
+            cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+        }, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+        let open = true
+        while open {
+            // Reading what it says also waits a quarter of a second between two looks.
+            let said = std.bytes.Bytes.new()
+            let got = try child.read_stdout_within(mut said, QUARTER)
+            match got {
+                .Ok(n) => {
+                    if n == 0 { open = false }
+                    adamite.run.log(said.into_str_lossy())
+                }
+                .Err(e) => if e.kind != .TimedOut { open = false }
+            }
+            let done = received(CACHE) ?? 0
+            if done >= last && done < total {
+                last = done
+                let ms = (std.sys.Clock.now() - start) / 1000000
+                let speed: Option<u64> = if ms >= 1000 { .Some(done / ms * 1000) } else { .None }
+                report(Download { done, total, bytes_per_second: speed })
+            }
+        }
+        child.close_exit()? == std.sys.Exit.Code { code: 0 }
+    } catch { std.sys.IoError { .. } => fail problem("Couldn't download Adamite: skopeo couldn't be started.") }
+    if !ok { fail problem("Adamite couldn't be downloaded. Check the connection or install from this USB stick.") }
+    // Only skopeo's success confirms the whole image, including its digest.
+    report(Download { done: total, total, bytes_per_second: .None })
+    report(Download { done: 0, total: 0, bytes_per_second: .None })
+    .Some(reference)
+}
+
+/// The OCI writer renames oci-put-blob* into blobs/sha256 as each layer finishes. Count completed files
+/// first to avoid counting a rename twice.
+pub fn received(directory: str) -> Option<u64> needs { std.sys.Fs } {
+    let bytes: u64 = 0
+    for place in [("$directory/blobs/sha256", ""), (directory.clone(), "oci-put-blob")] {
+        let entries = std.sys.Fs.list(place.0) catch {
+            std.sys.IoError { kind, .. } => if kind == .NotFound { continue } else { return .None }
+        }
+        for entry in entries {
+            if !entry.name.starts_with(place.1) { continue }
+            // Renamed since: the next look counts it.
+            let .Ok(meta) = try std.sys.Fs.lstat("${place.0}/${entry.name}") else { return .None }
+            bytes += meta.len
+        }
+    }
+    .Some(bytes)
+}

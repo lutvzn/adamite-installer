@@ -1,0 +1,21 @@
+/// Looking into JSON as serde_json's `value["key"]` does: what isn't there is null.
+namespace adamite.json
+
+pub fn parse(text: str) -> Option<std.json.Value> {
+    try { Option<std.json.Value>.Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn get(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null } }
+pub fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+/// Empty if it isn't text. `is_str` tells the two apart where that matters.
+pub fn text(v: std.json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
+pub fn number(v: std.json.Value, key: str) -> Option<u64> { get(v, key).as_u64() }
+
+pub fn items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() { return .None }
+    let all: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while v.at_view(i) is .Some(one) { all.push(one.to_owned()); i += 1 }
+    .Some(all)
+}

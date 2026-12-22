@@ -1,0 +1,31 @@
+/// The tests of ../src/machine.rs.
+namespace adamite.machine
+
+test "reads the memory" {
+    assert memory("MemTotal:       16123456 kB\nMemFree: 1 kB\n") == Option<u64>.Some(16123456)
+    assert memory("nonsense").is_none()
+}
+
+test "secure boot" {
+    assert is_on("SecureBoot enabled\n")
+    assert !is_on("SecureBoot disabled\nPlatform is in Setup Mode\n")
+    assert !is_on("EFI variables are not supported on this system\n")
+    assert is_enrolled("key.der is already enrolled\n") && !is_enrolled("key.der is not enrolled\n") && !is_enrolled("")
+}
+
+fn add(name: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/power/$name")?
+    for f in files { std.sys.write_text("/power/$name/${f.0}", "${f.1}\n")? }
+}
+
+test "finds the battery" {
+    provide { std.sys.MemFs } {
+        assert battery_in("/power").is_none()
+        add("AC", [("type", "Mains")])?
+        add("pad", [("type", "Battery"), ("scope", "Device"), ("capacity", "5")])?
+        assert battery_in("/power").is_none()
+        add("BAT0", [("type", "Battery"), ("capacity", "29"), ("status", "Discharging")])?
+        let .Some(found) = battery_in("/power") else { assert false; return }
+        assert found.is_low() && !Battery { plugged_in: true, ..found }.is_low()
+    }
+}

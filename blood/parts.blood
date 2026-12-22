@@ -1,0 +1,194 @@
+/// Changing the partitions on the disk: the part of ../src/install.rs that writes to the partition table.
+namespace adamite.parts
+
+/// Adamite's own EFI partition, next to a Fedora that has the fedora folder on the other one.
+pub const OWN_ESP: u64 = 536870912
+pub const BOOT_SIZE: u64 = 1073741824
+const MIB: u64 = 1048576
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+pub fn set_type(disk: adamite.disk.Disk, number: u32, kind: str) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let path = disk.path()
+    adamite.run.command("sfdisk", ["--no-reread", "--part-type", path.clone(), "$number", kind.clone()], .None)?
+    adamite.run.command("partx", ["--update", path.clone()], .None)?
+    // So that lsblk, which bootupd asks, has the new type.
+    adamite.run.command("udevadm", ["trigger", "--action=change", "--settle", path], .None)?
+}
+
+/// Tells the kernel about a changed partition table.
+priv fn reread(disk: adamite.disk.Disk) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    adamite.run.command("partx", ["--update", disk.path()], .None)?
+    adamite.run.command("udevadm", ["settle"], .None)?
+}
+
+/// The partition that starts there now.
+priv fn made(disk: adamite.disk.Disk, start: u64) -> str needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let .Some(now) = disk.refreshed() else { fail problem("The disk isn't there any more.") }
+    for p in now.parts { if p.start == start { return disk.partition(p.number) } }
+    fail problem("A partition isn't where it should be.")
+}
+
+/// Shrinks the other system if it has to, and makes Adamite's partition, and its own EFI partition at the
+/// start of the room if `own_esp`. Returns both.
+pub fn make_room(disk: adamite.disk.Disk, way: adamite.beside.Beside, own_esp: bool, unlock: str) -> (str, str)
+    needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    // In the log, so the old partition table can be put back by hand.
+    adamite.run.command("sfdisk", ["--dump", disk.path()], .None)?
+    if way.shrink is .Some(s) {
+        let fstype = ""
+        for p in disk.parts { if p.number == s.number { fstype = p.fstype.clone() } }
+        if fstype == "crypto_LUKS" {
+            // The filesystem inside gets smaller, then the partition. The encryption's header stays.
+            let part = disk.partition(s.number)
+            let opened = adamite.luks.open(part, unlock, true)?
+            let shrunk = try {
+                let inside = adamite.luks.look_open(part, opened)?
+                shrink_fs(opened, inside.fstype, s.size - inside.header)?
+            }
+            adamite.luks.close()
+            shrunk?
+            resize(disk, s.number, s.size, "", false)?
+        } else {
+            resize(disk, s.number, s.size, fstype, false)?
+        }
+    }
+    let esp_size = if own_esp { OWN_ESP } else { 0 }
+    let start = way.start + esp_size
+    let lines = "start=${start / MIB}MiB, size=${(way.size - esp_size) / MIB}MiB, type=${adamite.editor.LINUX}\n"
+    if own_esp { lines = "start=${way.start / MIB}MiB, size=${esp_size / MIB}MiB, type=${adamite.editor.EFI}\n$lines" }
+    adamite.run.command("sfdisk", ["--append", disk.path()], .Some(lines))?
+    adamite.run.command("udevadm", ["settle"], .None)?
+    let part = made(disk, start)?
+    adamite.run.command("mkfs.btrfs", ["--force", "--label", "adamite", part.clone()], .None)?
+    if !own_esp { return (part, disk.partition(way.esp)) }
+    let esp = made(disk, way.start)?
+    adamite.run.command("mkfs.vfat", ["-F", "32", "-n", "ADAMITE", esp.clone()], .None)?
+    (part, esp)
+}
+
+/// Makes a partition smaller or larger, and its filesystem with it unless `fstype` is empty. It keeps its start.
+priv fn resize(disk: adamite.disk.Disk, number: u32, size: u64, fstype: str, grow: bool)
+    needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let part = disk.partition(number)
+    let known: Vec<str> = ["", "ntfs", "ext4", "btrfs"]
+    if !known.contains(fstype) { fail problem("$fstype partitions can't be resized.") }
+    if !grow && !fstype.is_empty() { shrink_fs(part, fstype, size)? }
+    adamite.run.command("sfdisk", ["--no-reread", "-N", "$number", disk.path()], .Some(", ${size / MIB}MiB\n"))?
+    reread(disk)?
+    if !grow { return }
+    if fstype == "ntfs" {
+        adamite.run.command("ntfsresize", ["--no-progress-bar", part], .Some("y\n"))?
+    } else if fstype == "ext4" {
+        adamite.run.command("e2fsck", ["-f", "-y", part.clone()], .None)?
+        adamite.run.command("resize2fs", [part], .None)?
+    } else if fstype == "btrfs" {
+        btrfs_resize(part, "max")?
+    }
+}
+
+/// Makes the filesystem on a partition, or in an opened encrypted one, `size` bytes small.
+priv fn shrink_fs(device: str, fstype: str, size: u64) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    if fstype == "ntfs" {
+        adamite.run.command("ntfsresize", ["--no-progress-bar", "--size", "$size", device.clone()], .Some("y\n"))?
+    } else if fstype == "ext4" {
+        adamite.run.command("e2fsck", ["-f", "-y", device.clone()], .None)?
+        adamite.run.command("resize2fs", [device.clone(), "${size / 1024}K"], .None)?
+    } else if fstype == "btrfs" {
+        btrfs_resize(device, "$size")?
+    } else {
+        fail problem("$fstype partitions can't be resized.")
+    }
+}
+
+priv fn btrfs_resize(device: str, to: str) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let dir = "/run/adamite-resize"
+    make_dir(dir)?
+    adamite.run.command("mount", [device.clone(), dir.clone()], .None)?
+    let done = try adamite.run.command("btrfs", ["filesystem", "resize", to.clone(), dir.clone()], .None)
+    adamite.run.command("umount", [dir], .None)?
+    done?
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { adamite.run.Problem } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => fail problem("$path: it couldn't be made") }
+}
+
+/// Changes the partitions as planned, and returns Adamite's partition and the EFI partition.
+pub fn apply(disk: adamite.disk.Disk, layout: adamite.editor.Layout) -> (str, str)
+    needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let path = disk.path()
+    // In the log, so the old partition table can be put back by hand.
+    adamite.run.command("sfdisk", ["--dump", path.clone()], .None)?
+    // A partition is found by where it starts, because new ones get numbers only when they're made.
+    let creates = ""
+    for op in layout.ops() {
+        match op {
+            .NewTable => adamite.run.command("wipefs", ["--all", path.clone()], .None)?
+            .Delete(number) => {
+                adamite.run.command("sfdisk", ["--no-reread", "--delete", path.clone(), "$number"], .None)?
+                reread(disk)?
+            }
+            .Resize { number, size, fstype, grow } => resize(disk, number, size, fstype ?? "", grow)?
+            .SetType { number, kind } => {
+                adamite.run.command("sfdisk", ["--no-reread", "--part-type", path.clone(), "$number", kind.clone()], .None)?
+                reread(disk)?
+            }
+            .Create { start, size, kind } => creates.push("start=${start / MIB}MiB, size=${size / MIB}MiB, type=$kind\n")
+            .Format { start, fs, root } => {
+                if !creates.is_empty() {
+                    if layout.new_table {
+                        adamite.run.command("sfdisk", ["--no-reread", "--wipe", "always", path.clone()], .Some("label: gpt\n$creates"))?
+                    } else {
+                        adamite.run.command("sfdisk", ["--no-reread", "--append", path.clone()], .Some(creates))?
+                    }
+                    creates = ""
+                    reread(disk)?
+                }
+                let part = made(disk, start)?
+                adamite.run.command("wipefs", ["--all", part.clone()], .None)?
+                let mkfs = fs.mkfs()
+                let args: Vec<str> = []
+                for i in 1..mkfs.len() { args.push(mkfs[i].clone()) }
+                if root {
+                    args.push("--label")
+                    args.push("adamite")
+                }
+                args.push(part)
+                adamite.run.command(mkfs[0], args, .None)?
+            }
+        }
+    }
+    let .Some(root) = layout.root else { fail problem("Adamite's partition wasn't chosen.") }
+    let .Some(esp) = layout.esp else { fail problem("The EFI partition wasn't chosen.") }
+    (made(disk, root)?, made(disk, esp)?)
+}
+
+/// A new partition table with an EFI partition and Adamite's, for an encrypted Adamite. Without encryption,
+/// bootc makes them.
+pub fn erase(disk: adamite.disk.Disk) -> (str, str) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let table = "label: gpt\nsize=${OWN_ESP / MIB}MiB, type=${adamite.editor.EFI}\ntype=${adamite.editor.LINUX}\n"
+    adamite.run.command("sfdisk", ["--wipe", "always", "--wipe-partitions", "always", disk.path()], .Some(table))?
+    adamite.run.command("udevadm", ["settle"], .None)?
+    let esp = disk.partition(1)
+    adamite.run.command("mkfs.vfat", ["-F", "32", "-n", "EFI", esp.clone()], .None)?
+    (disk.partition(2), esp)
+}
+
+/// Splits Adamite's new partition in two: a /boot that GRUB can read, and the rest, to encrypt.
+pub fn split_boot(disk: adamite.disk.Disk, part: str) -> (str, str) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let .Some(now) = disk.refreshed() else { fail problem("The disk isn't there any more.") }
+    for old in now.parts {
+        if disk.partition(old.number) != part { continue }
+        let start = adamite.editor.up(old.start) / MIB
+        let end = (old.start + old.size) / MIB
+        let boot = BOOT_SIZE / MIB
+        adamite.run.command("sfdisk", ["--delete", disk.path(), "${old.number}"], .None)?
+        let kind = adamite.editor.LINUX
+        let lines = "start=${start}MiB, size=${boot}MiB, type=$kind\nstart=${start + boot}MiB, size=${end - start - boot}MiB, type=$kind\n"
+        adamite.run.command("sfdisk", ["--append", disk.path()], .Some(lines))?
+        adamite.run.command("udevadm", ["settle"], .None)?
+        return (made(disk, start * MIB)?, made(disk, (start + boot) * MIB)?)
+    }
+    fail problem("Adamite's new partition isn't there.")
+}

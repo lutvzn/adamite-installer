@@ -1,0 +1,237 @@
+/// Does what model.blood leaves in `Model.jobs`, on other threads, and gives back what it found.
+namespace adamite.work
+
+/// `struct pollfd`
+@repr(C) @derive(Copy)
+pub struct Poll { pub fd: i32, pub wanted: i16, pub got: i16 }
+
+/// What std doesn't have, or only for a descriptor of its own.
+/// Shareable, because these system calls can be made from any thread.
+pub shareable extern service Sys {
+    fn eventfd(start: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd";
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn poll(mut fds: Poll, n: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
+}
+
+/// Not waiting, and closed in the programs this starts.
+const NONBLOCK_CLOEXEC: i32 = 0x80800
+
+/// A descriptor that wakes the window. The window reads it before it looks in the channel.
+pub fn bell() -> i32 needs { Sys } fails { std.os.Errno } { Sys.eventfd(0, NONBLOCK_CLOEXEC)? }
+
+pub fn heard(bell: i32) needs { Sys } {
+    let eight: [u8; 8] = [0u8; 8]
+    let _ = try Sys.read(bell, mut eight)
+}
+
+priv fn tell(found: std.sync.Channel<adamite.model.Found>, bell: i32, move what: adamite.model.Found) needs { Sys } {
+    let _ = found.send(move what)
+    let one: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let _ = try Sys.write(bell, one)
+}
+
+/// Does jobs until the window closes the channel.
+pub fn worker(jobs: std.sync.Channel<adamite.model.Job>, found: std.sync.Channel<adamite.model.Found>, bell: i32)
+    needs { Sys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, adamite.export.Kernel } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        run(job, found, bell)
+    }
+}
+
+/// Why it didn't work, or nothing.
+priv fn why(result: Result<(), adamite.run.Problem>) -> str { if result is .Err(e) { e.why.clone() } else { "" } }
+
+priv fn run(job: adamite.model.Job, found: std.sync.Channel<adamite.model.Found>, bell: i32)
+    needs { Sys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, adamite.export.Kernel } {
+    match job {
+        .Machine => tell(found, bell, .Machine {
+            memory: adamite.machine.enough_memory(), refuses: adamite.machine.refuses_adamite(),
+            offline: adamite.source.can_install_offline(), tpm: adamite.machine.has_tpm2(),
+        })
+        .Around { disks } => {
+            let list: Option<Vec<adamite.disk.Disk>> = if disks { try_disks() } else { .None }
+            let controls = adamite.pad.touch_and_keyboard()
+            tell(found, bell, .Around {
+                disks: list, battery: adamite.machine.battery(), touch: controls.0, keyboard: controls.1,
+                wifi: adamite.network.active_wifi(),
+            })
+        }
+        .Networks => tell(found, bell, .Networks { online: adamite.network.connected(), wifis: adamite.network.wifis() })
+        .Disks => if try_disks() is .Some(list) { tell(found, bell, .Disks(list.clone())) }
+        .Room { look, disk, unlocked } => {
+            if disk.parts.is_empty() {
+                return tell(found, bell, .Room { look, disk: disk.clone(), ways: .Ok([]), esps: [], recoveries: [] })
+            }
+            let ways = try adamite.beside.look(disk, unlocked)
+            let esps: Vec<u32> = []
+            if ways is .Ok(all) {
+                for way in all {
+                    if esps.contains(way.esp) { continue }
+                    let fedora = try adamite.install.has_fedora(disk.partition(way.esp))
+                    if fedora is .Ok(yes) { if yes { esps.push(way.esp) } }
+                }
+            }
+            tell(found, bell, .Room { look, disk: disk.clone(), ways, esps, recoveries: adamite.recovery.options(disk) })
+        }
+        .Smallest { seq, slot, partition, fstype } => {
+            tell(found, bell, .Smallest { seq, slot, min: try adamite.editor.min_size(partition, fstype) })
+        }
+        .Join { wifi, password } => {
+            let done = try adamite.network.connect(wifi, password)
+            tell(found, bell, .Joined { name: wifi.name.clone(), why: why(done) })
+        }
+        .Unlock { number, partition, passphrase } => {
+            let done = try {
+                let _ = adamite.luks.look(partition, passphrase)?
+                adamite.luks.close()
+            }
+            tell(found, bell, .Unlocked { number, partition: partition.clone(), passphrase: passphrase.clone(), why: why(done) })
+        }
+        // Fails where GNOME's settings aren't there, and then there's nothing to change.
+        .UseLayout(sources) => {
+            let _ = try adamite.run.output("gsettings", ["set", "org.gnome.desktop.input-sources", "sources", sources.clone()])
+        }
+        .Install { choices, encrypts } => install(choices, encrypts, found, bell)
+        .FindExport { search, disk } => {
+            tell(found, bell, .Export { search, disk: disk.clone(), destination: try adamite.export.destination(disk) })
+        }
+        .SaveExport { disk, destination, key } => {
+            let note = try adamite.export.save_to(disk, destination, key)
+            tell(found, bell, .Saved(match note { .Ok(said) => said.clone(), .Err(e) => e.why.clone() }))
+        }
+        .System(what) => { let _ = try adamite.run.output("systemctl", [what.clone()]) }
+        // The window has the timers.
+        .After { .. } => {}
+    }
+}
+
+priv fn try_disks() -> Option<Vec<adamite.disk.Disk>> needs { std.sys.Process, std.sys.Fs } {
+    let list = try adamite.disk.list()
+    match list { .Ok(list) => .Some(list.clone()), .Err(_) => .Some([]) }
+}
+
+priv fn install(choices: adamite.install.Choices, encrypts: bool, found: std.sync.Channel<adamite.model.Found>, bell: i32)
+    needs { Sys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let c = choices.clone()
+    if encrypts {
+        let made = try adamite.install.recovery_key()
+        match made {
+            .Ok(key) => {
+                c.recovery_key = .Some(key.clone())
+                tell(found, bell, .RecoveryKey(key.clone()))
+            }
+            // Without a key, a changed TPM would lock the user out for good.
+            .Err(_) => return tell(found, bell, .Failed {
+                failure: adamite.install.Failure { reason: "Couldn't make a recovery key.", disk_changed: false }, log: "",
+            })
+        }
+    }
+    let failure = adamite.install.install(
+        c, { step => tell(found, bell, .Step(step)) }, { download => tell(found, bell, .Download(download)) },
+    )
+    if failure is .Some(f) {
+        tell(found, bell, .Failed { failure: f.clone(), log: last_lines(std.sys.Fs.read_text(adamite.run.LOG) ?? "", 200) })
+    } else {
+        tell(found, bell, .Installed)
+    }
+}
+
+/// Why it failed is at the end.
+pub fn last_lines(log: str, most: u64) -> str {
+    let all: Vec<str> = []
+    for line in log.replace("\r", "\n").replace("\0", "").lines() { all.push(line.clone()) }
+    let last: Vec<str> = []
+    for i in adamite.editor.less(all.len(), most)..all.len() { last.push(all[i].clone()) }
+    std.text.join(last, "\n")
+}
+
+/// A controller that's open.
+priv struct Open { name: str, fd: i32, pad: adamite.pad.Pad }
+
+/// The most controllers that are listened to at once.
+const PADS: u64 = 4
+
+/// Sends what every controller does, also those connected later.
+pub fn watch_pads(found: std.sync.Channel<adamite.model.Found>, bell: i32, vt: str)
+    needs { Sys, std.sys.Fs, std.sys.Clock, adamite.pad.Input } {
+    let open: Vec<Open> = []
+    let looked: u64 = 0
+    loop {
+        if found.is_closed() { return }
+        let now = std.sys.Clock.now()
+        if looked == 0 || now - looked >= 2000000000 {
+            looked = now
+            find_pads(mut open, found, bell)
+        }
+        if open.is_empty() {
+            std.sys.Clock.sleep(std.time.seconds(2))
+            continue
+        }
+        // One after the other. With one controller, which is nearly always, that's the same as all at once.
+        // shortcut: with more, one waits up to 8 ms for the others, poll them together if that's ever felt
+        let wait: i32 = if open.len() == 1 { 2000 } else { 8 }
+        let gone: Option<u64> = .None
+        for i in 0..open.len() {
+            let ready = Poll { fd: open[i].fd, wanted: 1, got: 0 }
+            let n = Sys.poll(mut ready, 1, wait) ?? 0
+            if n > 0 && !read_pad(mut open[i], found, bell, vt) { gone = .Some(i) }
+        }
+        if gone is .Some(i) {
+            // It was unplugged.
+            let _ = Sys.close(open[i].fd)
+            let _ = open.remove(i) ?? continue
+            tell(found, bell, .Pad(.Press(.Released)))
+            tell(found, bell, .Pad(.Connected(!open.is_empty())))
+        }
+    }
+}
+
+priv fn find_pads(mut open: Vec<Open>, found: std.sync.Channel<adamite.model.Found>, bell: i32)
+    needs { Sys, std.sys.Fs, adamite.pad.Input } {
+    for name in adamite.pad.devices() {
+        let known = open.len() >= PADS
+        for o in open { if o.name == name { known = true } }
+        if known { continue }
+        let made = adamite.pad.Pad.new(
+            adamite.pad.read(name, "capabilities/key"), adamite.pad.read(name, "capabilities/abs"), adamite.pad.read(name, "id/vendor"),
+        )
+        let .Some(p) = made else { continue }
+        // It isn't allowed yet if it was just connected. This runs again once it is.
+        let fd = open_device("/dev/input/$name") ?? continue
+        let pad = p.clone()
+        pad.range = adamite.pad.ranges(fd)
+        open.push(Open { name: name.clone(), fd, pad })
+        tell(found, bell, .Pad(.Connected(true)))
+    }
+}
+
+priv fn open_device(path: str) -> Option<i32> needs { Sys } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) ?? return .None
+        let fd = try Sys.open(c, NONBLOCK_CLOEXEC)
+        match fd { .Ok(fd) => .Some(fd), .Err(_) => .None }
+    }
+}
+
+/// False once it's gone.
+priv fn read_pad(mut o: Open, found: std.sync.Channel<adamite.model.Found>, bell: i32, vt: str) -> bool needs { Sys, std.sys.Fs } {
+    let events: [u8; 768] = [0u8; 768]
+    let got = Sys.read(o.fd, mut events) ?? 0
+    if got <= 0 { return false }
+    for i in 0..got.to_u64() / adamite.pad.EVENT {
+        let at = i * adamite.pad.EVENT
+        let kind = events[at + 16].to_u16() | events[at + 17].to_u16() << 8
+        let code = events[at + 18].to_u16() | events[at + 19].to_u16() << 8
+        let value: u32 = 0
+        for b in 0..4u64 { value = value | events[at + 20 + b].to_u32() << (8 * b).to_u32() }
+        let signed = if value >= 0x80000000 { (value.to_i64() - 0x100000000).to_i32() } else { value.to_i32() }
+        if o.pad.press(kind, code, signed) is .Some(pressed) {
+            if pressed == .Released || adamite.pad.on_screen(vt) { tell(found, bell, .Pad(.Press(pressed))) }
+        }
+    }
+    true
+}

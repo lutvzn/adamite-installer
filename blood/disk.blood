@@ -1,0 +1,164 @@
+/// Which disks there are, and which of them may be erased. A port of ../src/disk.rs.
+namespace adamite.disk
+
+/// The smallest disk to offer. Adamite takes 6 GB, and an update needs room for a second version.
+pub const MIN_SIZE: u64 = 32000000000
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Internal, Usb, SdCard }
+
+/// A partition, as far as installing next to it needs to know.
+@derive(Eq, Show)
+pub struct Part {
+    pub number: u32
+    /// In bytes from the start of the disk.
+    pub start: u64
+    pub size: u64
+    pub fstype: str
+    /// Such as "EFI System" or "Microsoft basic data".
+    pub kind: str
+    /// The name its filesystem has, such as "Windows". Often empty.
+    pub label: str
+}
+
+/// A disk that may be erased. The names come from the disk itself, so show them as plain text.
+@derive(Eq, Show)
+pub struct Disk {
+    /// The kernel's number for this disk. Every disk that is plugged in gets a new one, so unlike
+    /// /dev/sda it never moves to another disk, and unlike a serial number it is never shared.
+    pub seq: u64
+    pub size: u64
+    pub model: str
+    pub serial: str
+    pub kind: Kind
+    pub partitions: u64
+    pub windows: bool
+    pub parts: Vec<Part>
+}
+
+/// The size as shops print it.
+pub fn size(bytes: u64) -> str {
+    if bytes >= 1000000000000 {
+        "${tenths(bytes, 1000000000000)} TB"
+    } else if bytes < 1000000000 {
+        "${rounded(bytes, 1000000)} MB"
+    } else if bytes < 10000000000 {
+        "${tenths(bytes, 1000000000)} GB"
+    } else {
+        "${rounded(bytes, 1000000000)} GB"
+    }
+}
+
+priv fn rounded(bytes: u64, unit: u64) -> u64 { bytes / unit + (bytes % unit * 2) / unit }
+
+priv fn tenths(bytes: u64, unit: u64) -> str {
+    let n = rounded(bytes, unit / 10)
+    "${n / 10}.${n % 10}"
+}
+
+pub fn Disk.path(d: Disk) -> str { "/dev/disk/by-diskseq/${d.seq}" }
+
+pub fn Disk.partition(d: Disk, number: u32) -> str { "${d.path()}-part${number}" }
+
+pub fn Disk.is_same_device(d: Disk, other: Disk) -> bool {
+    d.seq == other.seq && d.size == other.size && d.model == other.model && d.serial == other.serial
+}
+
+/// This disk as it is now. An installation that failed leaves other things on it.
+pub fn Disk.refreshed(d: Disk) -> Option<Disk> needs { std.sys.Process, std.sys.Fs } {
+    let all = list() ?? []
+    for other in all {
+        if d.is_same_device(other) { return .Some(other.clone()) }
+    }
+    .None
+}
+
+/// Whether this is still the disk the user chose, with the same things on it.
+pub fn Disk.is_unchanged(d: Disk) -> bool needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    list()?.contains(d)
+}
+
+/// The disks that may be erased.
+pub fn list() -> Vec<Disk> needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let out = adamite.run.output("lsblk", [
+        "--json", "--bytes", "--tree", "--output",
+        "PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,DISK-SEQ,FSTYPE,PARTTYPENAME,MOUNTPOINTS,PARTN,START,LABEL",
+    ])?
+    if !out.ok { fail adamite.run.Problem { why: "lsblk: ${out.stderr}" } }
+    parse(out.stdout) { path =>
+        let name = path.replace("/dev/", "")
+        (std.sys.Fs.read_text("/sys/block/$name/device/type") ?? "").trim() == "SD"
+    }?
+}
+
+pub fn parse(json: str, is_sd_card: |str| -> bool) -> Vec<Disk> fails { adamite.run.Problem } {
+    let bytes = std.bytes.of_str(json)
+    try {
+        let devices = std.json.Cursor.new(bytes).field("blockdevices")?
+        let found: Vec<Disk> = []
+        while devices.next_elem()? is .Some(device) {
+            if one(device, is_sd_card)? is .Some(d) { found.push(d.clone()) }
+        }
+        found
+    } catch {
+        std.json.Bad { .. } => fail adamite.run.Problem { why: "lsblk: no list" }
+    }
+}
+
+/// Empty if it's missing or null.
+priv fn text(device: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    (device.opt_str(key)? ?? "").trim()
+}
+
+priv fn one(device: std.json.Cursor, is_sd_card: |str| -> bool) -> Option<Disk> fails { std.json.Bad } {
+    let path = text(device, "path")?
+    let .Some(size) = device.opt_u64("size")? else { return .None }
+    let .Some(seq) = device.opt_u64("disk-seq")? else { return .None }
+    // What isn't clearly writable and unused isn't offered. The installer's own disk is in use, and a
+    // second USB stick with an installer on it has iso9660.
+    let writable = device.opt_bool("ro")? == Option<bool>.Some(false)
+    if text(device, "type")? != "disk" || path.starts_with("/dev/zram") || !writable || size < MIN_SIZE
+        || text(device, "fstype")? == "iso9660" || in_use(device)? {
+        return .None
+    }
+    let tran = text(device, "tran")?
+    let kind: Kind = if tran == "usb" { .Usb } else if is_sd_card(path) { .SdCard } else { .Internal }
+    let disk = Disk {
+        seq, size, model: text(device, "model")?, serial: text(device, "serial")?, kind,
+        partitions: 0, windows: false, parts: [],
+    }
+    if device.opt_field("children")? is .Some(all) {
+        let children = all
+        while children.next_elem()? is .Some(child) {
+            disk.partitions += 1
+            let fstype = child.opt_str("fstype")? ?? ""
+            let name = child.opt_str("parttypename")? ?? ""
+            if name == "Microsoft reserved" || fstype == "BitLocker" { disk.windows = true }
+            let .Some(number) = child.opt_u64("partn")? else { continue }
+            let .Some(start) = child.opt_u64("start")? else { continue }
+            let .Some(size) = child.opt_u64("size")? else { continue }
+            // lsblk counts in sectors of 512 bytes, whatever the disk's own are.
+            if number > std.u32.MAX.to_u64() || start > std.u64.MAX / 512 { continue }
+            disk.parts.push(Part {
+                number: number.to_u32(), start: start * 512, size, fstype, kind: name,
+                label: child.opt_str("label")? ?? "",
+            })
+        }
+    }
+    .Some(disk)
+}
+
+/// Whether the disk, or anything on it, is mounted or used as swap.
+priv fn in_use(device: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(mounts) = device.opt_field("mountpoints")? else { return true }
+    while mounts.next_elem()? is .Some(m) {
+        if !(m.kind()? is .Null) { return true }
+    }
+    if device.opt_field("children")? is .Some(all) {
+        let children = all
+        while children.next_elem()? is .Some(child) {
+            if in_use(child)? { return true }
+        }
+    }
+    false
+}

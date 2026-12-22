@@ -1,0 +1,507 @@
+/// Erases the disk and installs Adamite on it. Runs as root, on the ISO. A port of ../src/install.rs; what
+/// changes the partition table is in parts.blood.
+namespace adamite.install
+
+const UPDATES: str = "ghcr.io/adamitelinux/adamite:latest"
+const TARGET: str = "/run/adamite-target"
+/// Adamite's encrypted partition while it's open.
+const OPENED: str = "adamite-root"
+const LOOK_EFI: str = "/run/adamite-look-efi"
+
+/// What happens to the disk.
+@derive(Eq, Show)
+pub enum How {
+    Erase
+    /// Next to what's there, mostly Windows.
+    Beside(adamite.beside.Beside)
+    /// Partitioned by hand.
+    Manual(adamite.editor.Layout)
+    /// A local recovery action. Never enters the normal partitioning or user setup paths.
+    Recover(adamite.recovery.Recovery)
+}
+
+pub fn How.recovers(h: How) -> bool { h is .Recover(_) }
+
+pub struct Choices {
+    pub disk: adamite.disk.Disk
+    pub user: adamite.user.User
+    /// The usernames that the system keeps for itself.
+    pub reserved: str
+    /// An X keyboard layout and its variant, such as "br" and "". The variant is often empty.
+    pub layout: str
+    pub variant: str
+    /// Such as "America/Sao_Paulo".
+    pub time_zone: str
+    /// The name of the device.
+    pub hostname: str
+    /// The active NetworkManager profile UUID, only if the user chose to keep it.
+    pub wifi: Option<str>
+    pub source: adamite.source.Source
+    pub how: How
+    /// Encrypts Adamite's partition, which this device's TPM unlocks, or else this key. None doesn't.
+    pub recovery_key: Option<str>
+    /// The passphrase of the encrypted partition that gets smaller, if it's encrypted.
+    pub unlock: str
+}
+
+@derive(Eq, Show)
+pub struct Failure {
+    pub reason: str
+    /// Whether the disk may have been erased already.
+    pub disk_changed: bool
+}
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+/// None if it worked.
+pub fn install(choices: Choices, on_step: |adamite.recovery.Step| -> (), on_download: |adamite.progress.Download| -> ()) -> Option<Failure>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let reached: adamite.recovery.Step = .Checking
+    let result = try {
+        // Keeps the PC from sleeping or turning off, also when the lid closes or someone presses the power
+        // button. `cat` ends when its input closes, so also if the installer crashes.
+        let awake = std.sys.spawn_io(std.sys.Command {
+            program: "systemd-inhibit",
+            args: [
+                "--what=sleep:idle:shutdown:handle-lid-switch:handle-power-key", "--who=Adamite", "--why=Installing",
+                "--mode=block", "cat",
+            ],
+            cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+        }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch {
+            std.sys.IoError { .. } => fail problem("systemd-inhibit: it couldn't be started")
+        }
+        defer { let _ = try awake.close_exit() }
+        run(choices, { step =>
+            reached = step
+            on_step(step)
+        }, on_download)?
+    }
+    adamite.progress.drop_cache()
+    let details = match result { .Ok(_) => return .None, .Err(e) => e.why.clone() }
+    adamite.run.log("\nFailure stage: ${reached.name()}\nFAILED: $details")
+    // So that trying again doesn't find the disk in use.
+    if !choices.how.recovers() { let _ = try unmount() }
+    .Some(Failure { reason: reason(choices, reached, details), disk_changed: reached != .Checking })
+}
+
+pub fn reason(choices: Choices, reached: adamite.recovery.Step, details: str) -> str {
+    if choices.how.recovers() { return details.clone() }
+    match reached {
+        // The disk hasn't been changed yet.
+        .Checking => details.clone()
+        // ntfsresize is safe to stop, but the partition table may already have changed.
+        .MakingRoom => match choices.how {
+            .Beside(way) => if way.shrink.is_some() {
+                "${way.next_to ?? "Windows"} couldn't be made smaller. It should still start, but check that it does before trying again. ($details)"
+            } else { "Adamite's partition couldn't be made. ($details)" }
+            .Manual(_) => "The partitions couldn't be changed. ($details)"
+            _ => "Adamite's partition couldn't be made. ($details)"
+        }
+        .Copying => match choices.source {
+            .Download => "Installing the downloaded image failed. Check the disk and the internet connection."
+            .ThisStick => "Copying Adamite from this USB stick didn't work. This way is experimental and needs about 4 GB of free memory. Try downloading instead."
+        }
+        .SettingUp => "Adamite was copied, but setting up the installed system failed."
+        .Finishing => "Adamite was copied, but the disk couldn't be closed properly."
+    }
+}
+
+priv fn write(path: str, content: str) needs { std.sys.Fs } fails { adamite.run.Problem } {
+    std.sys.write_text(path, content) catch { std.sys.IoError { .. } => fail problem("$path: it couldn't be written") }
+}
+
+priv fn run(choices: Choices, on_step: |adamite.recovery.Step| -> (), on_download: |adamite.progress.Download| -> ())
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { adamite.run.Problem } {
+    on_step(.Checking)
+    write(adamite.run.LOG, "")?
+    if choices.how is .Recover(action) { return adamite.recovery.run(choices.disk, action, on_step)? }
+    adamite.run.log("Installation source: ${choices.source.name()}")
+    if choices.user.check(choices.reserved) is .Some(why) { fail problem(why) }
+    if check_hostname(choices.hostname) is .Some(why) { fail problem(why) }
+    if !is_layout(choices.layout, choices.variant) { fail problem("This keyboard layout doesn't exist.") }
+    if !is_time_zone(choices.time_zone) { fail problem("This time zone doesn't exist.") }
+    adamite.firmware.check_install()?
+    unmount()?
+    // bootc reads this from the system it runs on, even when it installs another one. The ISO has none, so
+    // Fedora's installer writes one too. This is what Adamite's image has.
+    write("/etc/ostree/prepare-root.conf", "[composefs]\nenabled = yes\n[sysroot]\nreadonly = true\n")?
+    if choices.source == .Download {
+        adamite.run.command("nm-online", ["--quiet", "--timeout=10"], .None) catch {
+            adamite.run.Problem { .. } => fail problem("This device isn't connected to the internet. Connect it on the Internet page and try again.")
+        }
+    }
+    // Packing the live system can take minutes. Check the disk again *after* that, before making room,
+    // formatting or handing it to bootc.
+    let source = adamite.source.prepare(choices.source, on_download)?
+    let wifi: Option<adamite.network.Profile> = .None
+    if choices.wifi is .Some(uuid) { wifi = .Some(adamite.network.profile(uuid)?) }
+    if !choices.disk.is_unchanged()? { fail problem("The disk isn't there any more, or something on it changed. Choose it again.") }
+
+    let shrinks: Vec<adamite.beside.Shrink> = []
+    // Adamite's boot files go in the EFI partition's fedora folder, so another Fedora's there would be lost.
+    // Next to it, Adamite gets an EFI partition of its own.
+    let own_esp = false
+    let next_to = ""
+    match choices.how {
+        .Beside(way) => {
+            next_to = way.next_to ?? ""
+            if way.shrink is .Some(s) { if fstype(choices.disk, s.number) == "ntfs" { shrinks.push(s) } }
+            own_esp = has_fedora(choices.disk.partition(way.esp))?
+        }
+        .Manual(layout) => {
+            for op in layout.ops() {
+                if op is .Resize { number, size, fstype: fs, .. } {
+                    if fs == Option<str>.Some("ntfs") { shrinks.push(adamite.beside.Shrink { number, size }) }
+                }
+            }
+            if !layout.is_for(choices.disk) { fail problem("The partition plan belongs to a different disk.") }
+            if layout.check() is .Some(why) { fail problem(why) }
+            if layout.kept_esp() is .Some(number) {
+                if has_fedora(choices.disk.partition(number))? {
+                    fail problem("The EFI partition you chose has a folder named fedora already, from Fedora or a system based on it, such as Bazzite. Adamite's boot files would replace it, and that system wouldn't start any more. Make a new EFI partition for Adamite.")
+                }
+            }
+        }
+        _ => {}
+    }
+    if choices.how is .Beside(way) {
+        if way.shrink is .Some(s) {
+            if fstype(choices.disk, s.number) == "crypto_LUKS" {
+                // Before anything is written, as is the passphrase.
+                let _ = adamite.luks.open(choices.disk.partition(s.number), choices.unlock, false)?
+                adamite.luks.close()
+            }
+        }
+    }
+    for s in shrinks {
+        // Before anything is written, so that a Windows that didn't shut down fully changes nothing.
+        let said = adamite.run.output("ntfsresize", ["--no-progress-bar", "--no-action", "--size", "${s.size}", choices.disk.partition(s.number)])?
+        adamite.run.log("\n> ntfsresize --no-action\n${said.stdout}${said.stderr}")
+        if !said.ok { fail problem(adamite.beside.why_not("${said.stdout}${said.stderr}")) }
+    }
+    adamite.parts.make_dir(TARGET)?
+    let home: Option<adamite.home.Home> = .None
+    if choices.how is .Manual(layout) {
+        if layout.home_partition() is .Some(part) {
+            if choices.recovery_key.is_some() { fail problem("Turn off encryption to reuse this separate /home partition.") }
+            home = .Some(adamite.home.check(choices.disk, part, choices.user, TARGET)?)
+        }
+    }
+    // Recheck after image preparation and other potentially slow probes.
+    adamite.firmware.check_install()?
+    if home.is_some() {
+        if !choices.disk.is_unchanged()? { fail problem("The disk changed while checking /home. Choose it again.") }
+    }
+    if choices.how == .Erase && choices.recovery_key.is_none() {
+        on_step(.Copying)
+        adamite.run.command("bootc", bootc_args(choices.disk.path(), source), .None)?
+        on_step(.SettingUp)
+        // bootc makes a BIOS boot partition, an EFI one and the system's, in this order.
+        adamite.run.command("mount", [choices.disk.partition(3), TARGET.clone()], .None)?
+    } else {
+        on_step(.MakingRoom)
+        let made = match choices.how {
+            .Beside(way) => adamite.parts.make_room(choices.disk, way, own_esp, choices.unlock)?
+            .Manual(layout) => adamite.parts.apply(choices.disk, layout)?
+            _ => adamite.parts.erase(choices.disk)?
+        }
+        on_step(.Copying)
+        copy(choices, source, made.0, made.1, own_esp, next_to) { on_step(.SettingUp) }?
+    }
+    let root = deployment(TARGET)?
+    // /var is shared between all versions of the system, so it isn't part of this one.
+    adamite.run.command("mount", ["--bind", "$TARGET/ostree/deploy/default/var", "$root/var"], .None)?
+    if home is .Some(h) { h.mount(root, choices.user)? }
+    // configure relabels /etc with the installed system's SELinux policy.
+    if wifi is .Some(p) { adamite.network.install(p, root)? }
+    configure(root, choices, home.is_some())?
+    on_step(.Finishing)
+    unmount()?
+}
+
+priv fn fstype(disk: adamite.disk.Disk, number: u32) -> str {
+    for p in disk.parts { if p.number == number { return p.fstype.clone() } }
+    ""
+}
+
+/// Encrypts and mounts the partitions that were made, and has bootc copy Adamite to them.
+priv fn copy(choices: Choices, source: str, made: str, esp: str, own_esp: bool, next_to: str, copied: || -> ()) -> Result<(), adamite.run.Problem>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.os.Libc } {
+    try {
+        let shared: u32 = if choices.how is .Beside(way) { way.esp } else { 0 }
+        // The other systems are on the EFI partition Adamite uses, or the one it didn't, with Fedora.
+        let others = ""
+        if own_esp {
+            let part = choices.disk.partition(shared)
+            adamite.run.command("mount", ["-o", "ro", part.clone(), LOOK_EFI.clone()], .None)?
+            others = other_systems(LOOK_EFI, fs_uuid(part)?, if next_to.is_empty() { "Fedora" } else { next_to })
+            adamite.run.command("umount", [LOOK_EFI.clone()], .None)?
+        }
+        let luks = ""
+        if choices.recovery_key is .Some(key) {
+            let split = adamite.parts.split_boot(choices.disk, made)?
+            luks = encrypt(split.1, key)?
+            let root = "/dev/mapper/$OPENED"
+            adamite.run.command("mkfs.btrfs", ["--force", "--label", "adamite", root.clone()], .None)?
+            adamite.run.command("mkfs.ext4", ["-F", "-L", "boot", split.0.clone()], .None)?
+            adamite.run.command("mount", [root, TARGET.clone()], .None)?
+            adamite.parts.make_dir("$TARGET/boot")?
+            adamite.run.command("mount", [split.0.clone(), "$TARGET/boot"], .None)?
+        } else {
+            adamite.run.command("mount", [made.clone(), TARGET.clone()], .None)?
+        }
+        let efi = "$TARGET/boot/efi"
+        adamite.parts.make_dir(efi)?
+        adamite.run.command("mount", [esp.clone(), efi.clone()], .None)?
+        if !own_esp { others = other_systems(efi, fs_uuid(esp)?, "") }
+        let args = beside_args(source, luks)
+        if own_esp {
+            // bootupd installs to the first EFI partition on the disk, which is the other Fedora's, so that
+            // one isn't one while it does. It points the firmware's "Fedora" entry at Adamite, and that was the
+            // other one's, so it gets one with its own name. Made first, so that bootupd's goes before it.
+            adamite.run.command("efibootmgr", [
+                "--quiet", "--create", "--disk", choices.disk.path(), "--part", "$shared", "--label",
+                if next_to.is_empty() { "Fedora (before Adamite)" } else { next_to.clone() },
+                "--loader", "\\EFI\\fedora\\shimx64.efi",
+            ], .None)?
+            // Record the pair on Adamite's EFI partition before touching the original one.
+            adamite.interrupted.record(choices.disk, shared, esp, efi)?
+            // Even a failed notification from partx or udev can mean sfdisk succeeded.
+            let installed = try {
+                adamite.parts.set_type(choices.disk, shared, adamite.editor.LINUX)?
+                adamite.run.command("bootc", args, .None)?
+            }
+            adamite.parts.set_type(choices.disk, shared, adamite.editor.EFI)?
+            adamite.interrupted.clear(efi)?
+            installed?
+        } else {
+            adamite.run.command("bootc", args, .None)?
+        }
+        copied()
+        if !others.is_empty() { write("$TARGET/boot/grub2/custom.cfg", others)? }
+    }
+}
+
+/// Whether an EFI partition has a fedora folder, which is where Adamite's boot files go too.
+pub fn has_fedora(partition: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    adamite.parts.make_dir(LOOK_EFI)?
+    adamite.run.command("mount", ["-o", "ro", partition.clone(), LOOK_EFI.clone()], .None)?
+    let taken = std.sys.Fs.exists("$LOOK_EFI/EFI/fedora") ?? true
+    adamite.run.command("umount", [LOOK_EFI.clone()], .None)?
+    taken
+}
+
+priv fn fs_uuid(partition: str) -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output("blkid", ["-s", "UUID", "-o", "value", partition.clone()])?
+    let uuid = out.stdout.trim()
+    if !out.ok || uuid.is_empty() { fail problem("$partition has no filesystem ID.") }
+    uuid
+}
+
+/// A menu entry for each other system on the EFI partition with this filesystem ID, for GRUB's menu, which
+/// then shows for 5 seconds instead of staying hidden. Empty if there's none. The fedora folder is Adamite's
+/// own, unless it's on another EFI partition: then it's the system named `fedora`.
+pub fn other_systems(efi: str, uuid: str, fedora: str) -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for dir in std.sys.Fs.list("$efi/EFI") ?? [] {
+        let name = dir.name.clone()
+        let plain = !name.is_empty()
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !(is_alphanumeric(b) || b == '-' || b == '_' || b == '.') { plain = false }
+        }
+        if !plain { continue }
+        // Most start with shim and GRUB, openSUSE's without the x64. Then systemd-boot, rEFInd and Limine.
+        let loaders: Vec<str> = [
+            "shimx64.efi", "shim.efi", "grubx64.efi", "grub.efi", "systemd-bootx64.efi", "refind_x64.efi", "BOOTX64.EFI",
+        ]
+        let low = std.text.ascii_lower_str(name)
+        let rest = name[1..name.len()].clone()
+        let first = name[0..1].clone()
+        let title = "${std.text.ascii_upper_str(first)}$rest"
+        if low == "fedora" {
+            if fedora.is_empty() { continue }
+            title = fedora.clone()
+        } else if low == "boot" {
+            continue
+        } else if low == "microsoft" {
+            title = "Windows"
+            loaders = ["Boot/bootmgfw.efi"]
+        } else if low == "opensuse" {
+            title = "openSUSE"
+        } else if low == "systemd" {
+            // Arch, NixOS or Pop!_OS, which can't be told apart here.
+            title = "Linux"
+        }
+        for loader in loaders {
+            let path = "/EFI/$name/$loader"
+            let .Ok(meta) = try std.sys.Fs.stat("$efi$path") else { continue }
+            if !(meta.kind is .File) { continue }
+            found.push("menuentry '$title' {\n  insmod part_gpt\n  insmod fat\n  insmod chain\n  search --no-floppy --fs-uuid --set=root $uuid\n  chainloader $path\n}\n")
+            break
+        }
+    }
+    if found.is_empty() { return "" }
+    found.sort()
+    "set timeout_style=menu\nset timeout=5\n${std.text.join(found, "")}"
+}
+
+priv fn is_alphanumeric(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+pub fn beside_args(source: str, luks: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "install", "to-filesystem", "--skip-finalize", "--source-imgref", source.clone(), "--target-imgref", UPDATES,
+        "--skip-fetch-check",
+    ]
+    if !luks.is_empty() {
+        // The system unlocks Adamite's partition with the TPM at boot, or else asks for the recovery key.
+        for arg in ["--karg", "rd.luks.uuid=$luks", "--karg", "rd.luks.options=tpm2-device=auto"] { args.push(arg.clone()) }
+    }
+    args.push(TARGET.clone())
+    args
+}
+
+pub fn bootc_args(disk: str, source: str) -> Vec<str> {
+    [
+        "install", "to-disk", "--wipe", "--filesystem", "btrfs", "--source-imgref", source.clone(), "--target-imgref",
+        UPDATES, "--skip-fetch-check", disk.clone(),
+    ]
+}
+
+/// Encrypts Adamite's partition with the recovery key, lets this device's TPM unlock it too, and opens it as
+/// OPENED. Returns its UUID, by which the system finds it at boot.
+priv fn encrypt(part: str, key: str) -> str needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { adamite.run.Problem } {
+    let file = "/run/adamite-recovery-key"
+    let at = std.path.OsPath.from_str(file)
+    let _ = try std.sys.Fs.remove(file)
+    // Only root can read it, and only while it's needed. Without a newline, which isn't typed at boot.
+    defer { let _ = try std.sys.Fs.remove(file) }
+    try {
+        let fd = std.sys.Fs.open_mode_os(at, .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(key))?
+    } catch { std.sys.IoError { .. } => fail problem("$file: it couldn't be written") }
+    adamite.run.command("cryptsetup", ["luksFormat", "--batch-mode", "--type", "luks2", "--key-file", file.clone(), part.clone()], .None)?
+    // PCR 7 holds the Secure Boot state, so the TPM refuses when that changes, or for another system.
+    adamite.run.command("systemd-cryptenroll", ["--tpm2-device=auto", "--tpm2-pcrs=7", "--unlock-key-file=$file", part.clone()], .None)?
+    adamite.run.command("cryptsetup", ["open", "--key-file", file.clone(), part.clone(), OPENED.clone()], .None)?
+    fs_uuid(part)?
+}
+
+/// A key in systemd's format for recovery keys: 64 letters that are hard to mix up, in groups of eight.
+pub fn recovery_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let modhex = "cbdefghijklnrtuv"
+    let key = ""
+    let bytes = std.sys.Random.bytes(32)?
+    for i in 0..32u64 {
+        if i > 0 && i % 4 == 0 { key.push("-") }
+        let high = (bytes[i] >> 4).to_u64()
+        let low = (bytes[i] & 15).to_u64()
+        key.push(modhex[high..high + 1])
+        key.push(modhex[low..low + 1])
+    }
+    key
+}
+
+/// The folder with the system that was just installed. There is only one.
+pub fn deployment(target: str) -> str needs { std.sys.Fs } fails { adamite.run.Problem } {
+    let folder = "$target/ostree/deploy/default/deploy"
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${entry.name}"
+        let .Ok(meta) = try std.sys.Fs.stat(path) else { continue }
+        if meta.kind is .Dir { found.push(path) }
+    }
+    if found.len() != 1 { fail problem("$folder: expected one system") }
+    found[0].clone()
+}
+
+/// Everything bootc leaves out: the user, the keyboard, the time zone and the language.
+priv fn configure(root: str, choices: Choices, separate_home: bool) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let etc = "$root/etc"
+    write("$etc/vconsole.conf", vconsole(choices.layout, choices.variant, "$root/usr/lib/kbd/keymaps/xkb"))?
+    write("$etc/locale.conf", "LANG=en_US.UTF-8\n")?
+    write("$etc/hostname", "${choices.hostname}\n")?
+    let zone = "usr/share/zoneinfo/${choices.time_zone}"
+    if !is_file("$root/$zone") { fail problem("Adamite doesn't have the time zone ${choices.time_zone}.") }
+    std.sys.Fs.symlink("../$zone", "$etc/localtime") catch { std.sys.IoError { .. } => fail problem("/etc/localtime: it couldn't be made") }
+
+    // Everything written here gets the wrong SELinux label, and the new system would refuse to read it. The
+    // ISO's own setfiles doesn't know all labels of the image, so use the image's.
+    let contexts = "/etc/selinux/targeted/contexts/files/file_contexts"
+    let u = choices.user.clone()
+    adamite.parts.make_dir("$root/var/home")?
+    // Where SELinux is enforcing, useradd may only make the home in a folder labeled for homes.
+    adamite.run.command("chroot", [root.clone(), "setfiles", contexts.clone(), "/var/home"], .None)?
+    // useradd would make the group itself, but only with the same ID as the user.
+    adamite.run.command("chroot", [root.clone(), "groupadd", "--gid", "${u.gid}", "--", u.name.clone()], .None)?
+    let args: Vec<str> = [root.clone(), "useradd", "--uid", "${u.uid}", "--gid", u.name.clone()]
+    if separate_home {
+        for arg in ["--no-create-home", "--home-dir", "/var/home/${u.name}"] { args.push(arg.clone()) }
+    } else {
+        args.push("--create-home")
+    }
+    for arg in ["--groups", "wheel", "--comment", u.full_name.clone(), "--", u.name.clone()] { args.push(arg.clone()) }
+    adamite.run.command("chroot", args, .None)?
+    // useradd left /etc/shadow labeled like /etc. Where SELinux is enforcing, as in the live system, chpasswd
+    // may only replace it once it has its own label again.
+    adamite.run.command("chroot", [root.clone(), "setfiles", contexts.clone(), "/etc"], .None)?
+    adamite.run.command("chroot", [root.clone(), "chpasswd"], .Some("${u.name}:${u.password}\n"))?
+    if separate_home {
+        // The existing home was labeled before creating the account. Don't traverse it twice.
+        adamite.run.command("chroot", [root.clone(), "setfiles", "-e", "/var/home", contexts, "/etc", "/var"], .None)?
+    } else {
+        adamite.run.command("chroot", [root.clone(), "setfiles", contexts, "/etc", "/var"], .None)?
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat(path)
+    if found is .Ok(meta) { meta.kind is .File } else { false }
+}
+
+/// adamite-greeter and the desktops read XKBLAYOUT, and the text console KEYMAP. Not every layout has a
+/// console version. Without one, the console stays US.
+pub fn vconsole(layout: str, variant: str, keymaps: str) -> str needs { std.sys.Fs } {
+    let keymap = if variant.is_empty() { layout.clone() } else { "$layout-$variant" }
+    let file = if is_file("$keymaps/$keymap.map.gz") { "KEYMAP=$keymap\n" } else { "" }
+    file.push("XKBLAYOUT=$layout\n")
+    if !variant.is_empty() { file.push("XKBVARIANT=$variant\n") }
+    file
+}
+
+/// What's wrong with it, if anything.
+pub fn check_hostname(name: str) -> Option<str> {
+    let good = !name.is_empty() && name.len() <= 63 && !name.starts_with("-") && !name.ends_with("-")
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { good = false }
+    }
+    if good { .None } else { .Some("The device name can only have small letters, digits, and - in between.") }
+}
+
+priv fn is_plain(text: str, plus: bool) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(is_alphanumeric(b) || b == '_' || b == '-' || plus && b == '+') { return false }
+    }
+    true
+}
+
+pub fn is_layout(layout: str, variant: str) -> bool { !layout.is_empty() && is_plain(layout, false) && is_plain(variant, false) }
+
+pub fn is_time_zone(zone: str) -> bool needs { std.sys.Fs } {
+    for part in zone.split("/") { if part.is_empty() || !is_plain(part, true) { return false } }
+    is_file("/usr/share/zoneinfo/$zone")
+}
+
+/// Also what bootc leaves mounted: the first when it's done, the second when it fails.
+priv fn unmount() needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    for place in [TARGET, "/run/bootc/storage", "/run/bootc/mounts/rootfs"] {
+        let mounts = std.sys.Fs.read_text("/proc/mounts") ?? ""
+        if mounts.is_empty() { fail problem("/proc/mounts: it couldn't be read") }
+        if mounts.contains(" $place ") { adamite.run.command("umount", ["--recursive", place.clone()], .None)? }
+    }
+    if std.sys.Fs.exists("/dev/mapper/$OPENED") ?? false { adamite.run.command("cryptsetup", ["close", OPENED.clone()], .None)? }
+    adamite.luks.close()
+}

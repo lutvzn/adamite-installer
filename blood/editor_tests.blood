@@ -1,0 +1,120 @@
+/// The tests of ../src/editor.rs.
+namespace adamite.editor
+
+const GB: u64 = 1000000000
+
+fn part(number: u32, start: u64, size: u64, fstype: str, kind: str) -> adamite.disk.Part {
+    adamite.disk.Part { number, start, size, fstype: fstype.clone(), kind: kind.clone(), label: "" }
+}
+
+/// Windows on a 512 GB disk.
+fn windows() -> adamite.disk.Disk {
+    adamite.disk.Disk {
+        seq: 1, size: 512 * GB, model: "", serial: "", kind: .Internal, partitions: 4, windows: true,
+        parts: [
+            part(1, MIB, 100 * MIB, "vfat", "EFI System"),
+            part(2, 101 * MIB, 16 * MIB, "", "Microsoft reserved"),
+            part(3, 117 * MIB, 510 * GB, "ntfs", "Microsoft basic data"),
+            part(4, 117 * MIB + 510 * GB, GB, "ntfs", "Windows recovery environment"),
+        ],
+    }
+}
+
+fn last_free(l: Layout) -> (u64, u64) {
+    let items = l.items()
+    match items[items.len() - 1] { .Free { start, size } => (start, size), .Slot(_) => (0, 0) }
+}
+
+test "plans changes in order" {
+    let layout = Layout.new(windows())
+    assert !layout.changed()
+    assert layout.esp == Option<u64>.Some(MIB)
+    assert layout.check() == Option<str>.Some("Choose a partition for Adamite, or make one in free space.")
+    layout.delete(3)
+    layout.resize(2, 200 * GB)
+    let (start, size) = last_free(layout)
+    assert size > 0
+    layout.create(start, size, .None, false)
+    assert layout.check().is_none()
+    let ops = layout.ops()
+    assert ops.len() == 4
+    assert ops[0] == Op.Delete(4)
+    assert ops[1] == Op.Resize { number: 3, size: down(200 * GB), fstype: .Some("ntfs"), grow: false }
+    assert ops[2] == Op.Create { start, size: down(size), kind: LINUX }
+    assert ops[3] == Op.Format { start, fs: .Btrfs, root: true }
+    let words = layout.describe()
+    assert words[0] == "Delete partition 4 (Windows recovery environment)"
+    assert words[1].starts_with("Make partition 3 (Microsoft basic data) smaller, from 510 GB to 200 GB")
+    assert words[2].ends_with("partition for Adamite")
+}
+
+test "uses an existing partition" {
+    let layout = Layout.new(windows())
+    layout.set_root(117 * MIB)
+    let ops = layout.ops()
+    assert ops[0] == Op.SetType { number: 3, kind: LINUX }
+    assert ops[1] == Op.Format { start: 117 * MIB, fs: .Btrfs, root: true }
+    // Choosing another one leaves the first as it was.
+    layout.set_root(117 * MIB + 510 * GB)
+    assert layout.slots[2].format.is_none()
+    assert layout.check() == Option<str>.Some("Adamite's partition needs at least 32 GB.")
+}
+
+test "reuses home without scheduling partition changes" {
+    let disk = windows()
+    disk.parts[3].fstype = "ext4"
+    let layout = Layout.new(disk)
+    let home = layout.slots[3].start
+    layout.set_root(117 * MIB)
+    let without_home = layout.ops()
+
+    layout.set_home(.Some(home))
+    assert layout.home_partition() == Option<adamite.disk.Part>.Some(disk.parts[3].clone())
+    assert layout.check().is_none()
+    assert layout.ops() == without_home
+    let words = layout.describe()
+    assert words[words.len() - 1] == "Reuse partition 4 (Windows recovery environment) for /home without formatting it"
+    layout.resize(3, 200 * MIB)
+    layout.set_root(home)
+    layout.set_esp(home)
+    assert layout.ops() == without_home
+
+    layout.set_home(.None)
+    layout.resize(3, 200 * MIB)
+    layout.set_home(.Some(home))
+    // A resized partition can't be reused.
+    assert layout.home_partition().is_none()
+
+    let again = Layout.new(disk)
+    again.set_home(.Some(home))
+    again.delete(3)
+    assert again.home.is_none()
+    let erased = Layout.new(disk)
+    erased.set_home(.Some(home))
+    erased.erase_table()
+    assert erased.home.is_none()
+}
+
+test "starts over" {
+    let layout = Layout.new(windows())
+    layout.erase_table()
+    assert layout.items() == [Item.Free { start: MIB, size: down(512 * GB) - 2 * MIB }]
+    layout.create(MIB, 512 * MIB, .Some(.Fat), true)
+    let (start, size) = last_free(layout)
+    assert start == 513 * MIB
+    layout.create(start, size, .None, false)
+    assert layout.check().is_none()
+    let ops = layout.ops()
+    assert ops.len() == 5
+    assert ops[0] == Op.NewTable
+    assert ops[1] == Op.Create { start: MIB, size: 512 * MIB, kind: EFI }
+    assert ops[2] == Op.Create { start, size, kind: LINUX }
+    assert ops[3] == Op.Format { start: MIB, fs: .Fat, root: false }
+    assert layout.describe()[1] == "Make a 537 MB partition for EFI"
+}
+
+test "reads sizes" {
+    assert number_after("Estimated minimum size of the filesystem: 1234\n", "minimum size of the filesystem:")
+        == Option<u64>.Some(1234)
+    assert number_after("Block count: 5\nBlock size:               4096\n", "Block size:") == Option<u64>.Some(4096)
+}

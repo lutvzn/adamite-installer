@@ -1,0 +1,410 @@
+/// Save a recovery key or a summary of the installer log to a separate FAT stick. A port of ../src/export.rs.
+namespace adamite.export
+
+const NO_STICK: str = "Insert one separate, unmounted, writable USB drive formatted as FAT."
+const UNSURE: str = "Couldn't verify which USB drive is safe to use."
+
+@repr(C) @derive(Copy)
+pub struct Seq { pub n: u64 }
+
+/// What std doesn't have. The numbers are from Linux's headers.
+/// Shareable, because these system calls can be made from any thread.
+pub shareable extern service Kernel {
+    fn disk_seq(fd: i32, request: u64, ...mut seq: Seq) -> i32 fails { std.os.Errno } = "ioctl";
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, filesystem: std.ffi.CStr, flags: u64, options: std.ffi.CStr) -> i32 fails { std.os.Errno } = "mount";
+    fn umount2(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2";
+    fn syncfs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs";
+}
+
+const BLKGETDISKSEQ: u64 = 0x80081280
+const MS_RDONLY: u64 = 1
+const MS_REMOUNT: u64 = 32
+/// nosuid, nodev, noexec
+const SAFE_MOUNT: u64 = 14
+const UMOUNT_NOFOLLOW: i32 = 8
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+@derive(Eq)
+pub struct Destination {
+    pub seq: u64
+    pub part: Option<u32>
+    device: u64
+    disk_device: u64
+    size: u64
+    model: str
+    serial: str
+    /// Geometry and identifiers for the confirmation check, without exposing them.
+    layout: Vec<str>
+}
+
+pub fn Destination.path(d: Destination) -> str {
+    let base = "/dev/disk/by-diskseq/${d.seq}"
+    if d.part is .Some(n) { "$base-part$n" } else { base }
+}
+
+/// Without what's invisible, turns the text around or breaks the line.
+priv fn display(text: str) -> str {
+    let shown = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        let hidden = c < 32 || c >= 127 && c < 160 || c == 0x61c || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e
+            || c >= 0x2060 && c <= 0x206f || c == 0xfeff
+        if hidden || n == 80 { continue }
+        shown.push_char(c)
+        n += 1
+    }
+    shown.trim()
+}
+
+/// Plain text, including a session-specific disk number to distinguish identical sticks.
+pub fn Destination.description(d: Destination) -> str {
+    let model = display(d.model)
+    let serial = display(d.serial)
+    if model.is_empty() { model = "USB drive" }
+    let words = "$model, ${adamite.disk.size(d.size)} (USB disk ${d.seq}"
+    if d.part is .Some(n) { words.push(", partition $n") }
+    words.push(")")
+    if !serial.is_empty() { words.push("\nSerial: $serial") }
+    words
+}
+
+/// The currently eligible drive and volume. Use its description in the confirmation dialog.
+pub fn destination(target: adamite.disk.Disk) -> Destination needs { std.sys.Process } fails { adamite.run.Problem } {
+    let out = adamite.run.output("lsblk", [
+        "--json", "--bytes", "--tree", "--output",
+        "NAME,TYPE,TRAN,RO,DISK-SEQ,FSTYPE,PARTTYPE,MOUNTPOINTS,PARTN,MAJ:MIN,SIZE,MODEL,SERIAL,UUID,PARTUUID,START",
+    ])?
+    if !out.ok { fail problem("Couldn't inspect the USB drives.") }
+    select_destination(out.stdout, target.seq)?
+}
+
+/// Recheck the confirmed USB destination before writing the key or diagnostics.
+pub fn save_to(target: adamite.disk.Disk, expected: Destination, key: Option<str>) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Random, Kernel } fails { adamite.run.Problem } {
+    let name = "adamite-recovery-key"
+    let contents = if key is .Some(k) { k.clone() } else { "" }
+    if key.is_none() {
+        name = "adamite-installer-diagnostics"
+        let log = try {
+            let fd = std.sys.Fs.open(adamite.run.LOG, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let meta = std.sys.Fs.stat_fd(fd)?
+            if !(meta.kind is .File) { fail problem("The installer log isn't a regular file.") }
+            let start = adamite.editor.less(meta.len, LOG_LIMIT)
+            let bytes = std.bytes.Bytes.new()
+            let at = start
+            loop {
+                let n = std.sys.Fs.read_at(fd, at, 65536, mut bytes)?
+                if n == 0 || at + n >= start + LOG_LIMIT { break }
+                at += n
+            }
+            sanitize(bytes.into_str_lossy(), start != 0)
+        } catch {
+            std.sys.IoError { .. } => fail problem("Couldn't read the installer log.")
+            adamite.run.Problem { why } => fail problem(why)
+        }
+        contents = log
+    }
+    let current = destination(target)?
+    if current != expected { fail problem("The USB drive changed. Check the destination and try again.") }
+    let filename = save_on_volume(current, name, contents)?
+    "Saved $filename. You can remove the USB drive."
+}
+
+/// Opens a block node, and verifies that one rather than trusting a link lookup, if the stick was unplugged
+/// and a device number reused.
+priv fn open_device(path: str, device: u64, seq: u64, flags: i32) -> std.os.Fd needs { std.os.Libc, std.sys.Fs, Kernel } fails { adamite.run.Problem } {
+    let fd = std.os.open(path, std.os.O_NONBLOCK | std.os.O_CLOEXEC | flags, 0) catch {
+        std.os.Errno { .. } => fail problem("Couldn't safely open the USB drive.")
+    }
+    let same = try {
+        let raw = fd.fstat()?
+        std.sys.stat_mode(raw) & 0o170000 == 0o060000 && std.sys.stat_rdev(raw) == device && has_seq(fd, seq)
+    } catch { std.os.Errno { .. } => false }
+    if !same {
+        std.sys.Fs.close_quiet(move fd)
+        fail problem("Couldn't safely open the USB drive: the USB device changed")
+    }
+    fd
+}
+
+/// BLKGETDISKSEQ returns the whole disk's sequence number even for a partition.
+priv fn has_seq(fd: std.os.Fd, seq: u64) -> bool needs { Kernel } {
+    let found = Seq { n: 0 }
+    let done = try Kernel.disk_seq(fd.borrow().raw_fd(), BLKGETDISKSEQ, mut found)
+    done.is_ok() && found.n == seq
+}
+
+pub fn select_destination(text: str, target: u64) -> Destination fails { adamite.run.Problem } {
+    let .Some(json) = adamite.json.parse(text) else { fail problem(UNSURE) }
+    let .Some(disks) = adamite.json.items(adamite.json.get(json, "blockdevices")) else { fail problem(UNSURE) }
+    let selected: Option<Destination> = .None
+    for disk in disks {
+        let .Some(candidate) = fat_destination(disk, target)? else { continue }
+        if selected.is_some() { fail problem("More than one USB drive qualifies. Leave only the export drive plugged in.") }
+        selected = .Some(candidate.clone())
+    }
+    let .Some(one) = selected else { fail problem(NO_STICK) }
+    one.clone()
+}
+
+priv fn fat_destination(disk: std.json.Value, target: u64) -> Option<Destination> fails { adamite.run.Problem } {
+    if adamite.json.text(disk, "type") != "disk" || adamite.json.text(disk, "tran") != "usb" || !unused(disk) { return .None }
+    let .Some(parts) = children(disk) else { fail problem("Couldn't verify the USB drive's partitions.") }
+    if adamite.json.number(disk, "disk-seq") == Option<u64>.Some(target) { return .None }
+    let fats: u64 = 0
+    for part in parts {
+        let kind = adamite.json.get(part, "parttype")
+        let own = children(part)
+        let leaf = if own is .Some(c) { c.is_empty() } else { false }
+        if adamite.json.text(part, "type") != "part" || !unused(part) || !leaf || !kind.is_str() || is_efi(kind.as_str() ?? "") { return .None }
+        if adamite.json.text(part, "fstype") == "vfat" { fats += 1 }
+    }
+    if fats > 1 { fail problem("A USB drive has more than one FAT partition. Use a drive with one FAT volume.") }
+    fat_volume(disk, parts)
+}
+
+priv fn fat_volume(disk: std.json.Value, parts: Vec<std.json.Value>) -> Option<Destination> {
+    let seq = adamite.json.number(disk, "disk-seq") ?? 0
+    let size = adamite.json.number(disk, "size") ?? 0
+    let .Some(disk_device) = device_number(adamite.json.text(disk, "maj:min")) else { return .None }
+    if seq == 0 || size == 0 { return .None }
+    let found = Destination {
+        seq, part: .None, device: disk_device, disk_device, size, model: adamite.json.text(disk, "model"),
+        serial: adamite.json.text(disk, "serial"), layout: [],
+    }
+    for field in ["start", "size", "uuid", "partuuid", "parttype"] { found.layout.push(adamite.json.get(disk, field).encode()) }
+    if parts.is_empty() {
+        if adamite.json.text(disk, "fstype") != "vfat" || !adamite.json.get(disk, "parttype").is_null() { return .None }
+        return .Some(found)
+    }
+    if !adamite.json.get(disk, "fstype").is_null() { return .None }
+    for part in parts {
+        for field in ["partn", "start", "size", "uuid", "partuuid", "parttype", "fstype"] {
+            found.layout.push(adamite.json.get(part, field).encode())
+        }
+        if adamite.json.text(part, "fstype") != "vfat" { continue }
+        let number = adamite.json.number(part, "partn") ?? 0
+        if !is_data(adamite.json.text(part, "parttype")) || number == 0 || number > 65535 { return .None }
+        if (adamite.json.number(part, "start") ?? 0) == 0 || (adamite.json.number(part, "size") ?? 0) == 0 { return .None }
+        let .Some(device) = device_number(adamite.json.text(part, "maj:min")) else { return .None }
+        found.device = device
+        found.part = .Some(number.to_u32())
+    }
+    if found.part.is_some() { .Some(found) } else { .None }
+}
+
+/// Linux's encoding of major:minor in stat(2)'s dev_t.
+pub fn device_number(dev: str) -> Option<u64> {
+    let halves = dev.split(":")
+    if halves.len() != 2 { return .None }
+    try {
+        let major: u64 = std.num.parse_u32(halves[0])?.to_u64()
+        let minor: u64 = std.num.parse_u32(halves[1])?.to_u64()
+        Option<u64>.Some(((major & 0xfffff000) << 32) | ((major & 0xfff) << 8) | ((minor & 0xffffff00) << 12) | (minor & 0xff))
+    } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// None if they aren't a list.
+priv fn children(device: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !adamite.json.has(device, "children") { return .Some([]) }
+    adamite.json.items(adamite.json.get(device, "children"))
+}
+
+priv fn unused(device: std.json.Value) -> bool {
+    let .Some(mounts) = adamite.json.items(adamite.json.get(device, "mountpoints")) else { return false }
+    for m in mounts { if !m.is_null() { return false } }
+    let fs = adamite.json.get(device, "fstype")
+    let name = fs.as_str() ?? ""
+    adamite.json.get(device, "ro").as_bool() == Option<bool>.Some(false) && adamite.json.has(device, "fstype")
+        && (fs.is_null() || fs.is_str()) && name != "iso9660" && name != "udf"
+}
+
+priv fn is_efi(kind: str) -> bool {
+    std.text.ascii_lower_str(kind) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || mbr_type(kind) == 0xef
+}
+
+priv fn is_data(kind: str) -> bool {
+    let guid = std.text.ascii_lower_str(kind)
+    let types: Vec<u64> = [0x1, 0x4, 0x6, 0x7, 0xb, 0xc, 0xe, 0x83]
+    types.contains(mbr_type(kind)) || guid == "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+        || guid == "0fc63daf-8483-4772-8e79-3d69d8477de4"
+}
+
+/// 0 if it isn't one.
+priv fn mbr_type(kind: str) -> u64 {
+    let code = std.text.strip_prefix(std.text.ascii_lower_str(kind), "0x") ?? ""
+    if code.is_empty() || code.len() > 2 { 0 } else { std.num.parse_u64_radix(code, 16) ?? 0 }
+}
+
+const LOG_LIMIT: u64 = 8388608
+const EVENTS: u64 = 100
+
+priv fn commands() -> Vec<str> {
+    [
+        "/usr/libexec/adamite-live-image", "blkid", "bootc", "btrfs", "bwrap", "chroot", "cryptsetup", "dumpe2fs",
+        "e2fsck", "efibootmgr", "mkfs.btrfs", "mkfs.ext4", "mkfs.ntfs", "mkfs.vfat", "mount", "nm-online", "nmcli",
+        "ntfsresize", "partx", "resize2fs", "sfdisk", "skopeo", "systemctl", "systemd-cryptenroll", "udevadm", "umount",
+        "wipefs",
+    ]
+}
+
+priv fn diagnostics() -> Vec<str> {
+    [
+        "Installation source: Download", "Installation source: ThisStick", "Failure stage: Checking",
+        "Failure stage: MakingRoom", "Failure stage: Copying", "Failure stage: SettingUp", "Failure stage: Finishing",
+        "Input/output error", "No space left on device", "Cannot allocate memory", "Device or resource busy",
+        "Permission denied", "Read-only file system", "Connection timed out", "Connection refused",
+        "Network is unreachable", "manifest unknown", "failed its checksum", "couldn't be downloaded",
+        "couldn't be reached", "no longer active", "no supported saved profile",
+    ]
+}
+
+/// Emits only these fixed strings. Command arguments, failure details and arbitrary output can contain
+/// secrets, names, identifiers, URLs and paths.
+pub fn sanitize(log: str, truncated: bool) -> str {
+    let programs = commands()
+    let words = diagnostics()
+    let events: Vec<str> = []
+    let first = truncated
+    for line in log.split("\n") {
+        if first {
+            first = false
+            continue
+        }
+        let event = ""
+        if line.starts_with("> ") {
+            let end = line[2..line.len()].find(" ") ?? line.len() - 2
+            let program = line[2..2 + end]
+            for name in programs { if name == program { event = name.clone() } }
+        } else {
+            for word in words {
+                if line.contains(word) {
+                    event = word.clone()
+                    break
+                }
+            }
+            if event.is_empty() && line.starts_with("FAILED: ") { event = "Installer reported a failure" }
+        }
+        if !event.is_empty() { events.push(event) }
+    }
+    let summary = "Adamite installer 0.6.0 diagnostics\nSource, commands and known errors only.\n"
+    let from = adamite.editor.less(events.len(), EVENTS)
+    if truncated || from > 0 { summary.push("Some events omitted.\n") }
+    if events.is_empty() { summary.push("No recognized events.\n") }
+    for i in from..events.len() { summary.push("${events[i]}\n") }
+    summary
+}
+
+priv fn save_on_volume(d: Destination, name: str, contents: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Random, Kernel } fails { adamite.run.Problem } {
+    // An exclusive open of the whole disk fails if the kernel has it or a partition already claimed (e.g.
+    // mounted in another namespace). Release the claim just before the mount.
+    let whole = open_device("/dev/disk/by-diskseq/${d.seq}", d.disk_device, d.seq, std.os.O_EXCL)?
+    let source = open_device(d.path(), d.device, d.seq, 0) catch {
+        adamite.run.Problem { why } => {
+            std.sys.Fs.close_quiet(move whole)
+            fail problem(why)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move source)
+    std.sys.Fs.close_quiet(move whole)
+    let id = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail problem("Couldn't prepare the USB mount.") }
+    let base = "/run/adamite-export-"
+    for b in id { base.push("$b") }
+    // Fails if it's there already, so it's ours, and only root can look inside.
+    std.sys.Fs.create_dir_mode(base, 0o700) catch { std.sys.IoError { .. } => fail problem("Couldn't prepare the USB mount.") }
+    let at = "$base/usb"
+    // This doesn't follow a link, or remove a mount that failed to unmount.
+    defer {
+        let _ = try std.sys.Fs.remove(at)
+        let _ = try std.sys.Fs.remove(base)
+    }
+    std.sys.Fs.create_dir(at) catch { std.sys.IoError { .. } => fail problem("Couldn't prepare the USB mount.") }
+    mount_and_save(d, source, at, name, contents)?
+}
+
+priv fn mount_and_save(d: Destination, source: std.os.Fd, at: str, name: str, contents: str) -> str
+    needs { std.sys.Fs, std.os.Libc, Kernel } fails { adamite.run.Problem } {
+    provide { std.mem.Arena } {
+        // Give the kernel the verified device node via its open descriptor, avoiding a second lookup of the
+        // by-diskseq link during the mount. The mounted device is verified before it's made writable.
+        let done: Option<i32> = try {
+            let from = std.ffi.CStr.from_str("/proc/self/fd/${source.borrow().raw_fd()}")?
+            let to = std.ffi.CStr.from_str(at)?
+            Kernel.mount(from, to, c"vfat", SAFE_MOUNT | MS_RDONLY, c"fmask=0177,dmask=0077")?
+        }
+        if done.is_none() { fail problem("Couldn't mount the FAT USB drive.") }
+        let saved = write_checked(d, source, at, name, contents)
+        let closed: Option<i32> = try {
+            let to = std.ffi.CStr.from_str(at)?
+            Kernel.umount2(to, UMOUNT_NOFOLLOW)?
+        }
+        let stuck = "Couldn't unmount the USB drive. Do not remove it yet."
+        match saved {
+            .Ok(file) => {
+                if closed.is_none() { fail problem(stuck) }
+                file.clone()
+            }
+            .Err(e) => fail problem(if closed.is_none() { "${e.why} $stuck" } else { e.why })
+        }
+    }
+}
+
+priv fn write_checked(d: Destination, source: std.os.Fd, at: str, name: str, contents: str) -> Result<str, adamite.run.Problem>
+    needs { std.sys.Fs, std.os.Libc, std.mem.Arena, Kernel } {
+    try {
+        std.sys.Fs.close_quiet(open_device(d.path(), d.device, d.seq, 0)?)
+        let mounts = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+        let dev = (try std.sys.Fs.lstat(at))
+        let same = if dev is .Ok(meta) { meta.dev == d.device } else { false }
+        if !same || !has_seq(source, d.seq) || !only_mount(mounts, at) {
+            fail problem("Couldn't save to the USB drive: the USB device changed or is already mounted.")
+        }
+        let writable: Option<i32> = try {
+            let to = std.ffi.CStr.from_str(at)?
+            Kernel.mount(c"none", to, c"vfat", SAFE_MOUNT | MS_REMOUNT, c"")?
+        }
+        if writable.is_none() { fail problem("Couldn't save to the USB drive: it can't be written to.") }
+        write_export(at, name, contents)?
+    }
+}
+
+pub fn only_mount(mountinfo: str, mountpoint: str) -> bool {
+    let device = ""
+    for line in mountinfo.lines() {
+        let f = std.text.words_views(line)
+        if f.len() > 4 && f[4] == mountpoint && device.is_empty() { device = f[2].to_owned() }
+    }
+    let n: u64 = 0
+    for line in mountinfo.lines() {
+        let f = std.text.words_views(line)
+        if f.len() > 4 && f[2] == device { n += 1 }
+    }
+    n == 1
+}
+
+/// Never replaces a file. Returns the new one's name.
+pub fn write_export(folder: str, stem: str, contents: str) -> str needs { std.sys.Fs, Kernel } fails { adamite.run.Problem } {
+    for n in 1..1001u64 {
+        let name = if n == 1 { "$stem.txt" } else { "$stem-$n.txt" }
+        let path = std.path.OsPath.from_str("$folder/$name")
+        let fd = std.sys.Fs.open_mode_os(path, .CreateNew, 0o600) catch {
+            std.sys.IoError { kind, .. } => if kind == .Exists { continue } else { fail problem("Couldn't save to the USB drive.") }
+        }
+        let done: Option<i32> = try {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(contents))?
+            std.sys.Fs.sync(fd, .Stable)?
+            Kernel.syncfs(fd.borrow().raw_fd())?
+        }
+        if done.is_some() { return name }
+        let removed = try {
+            std.sys.Fs.remove_os(path)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        }
+        fail problem(if removed.is_ok() { "Couldn't save to the USB drive." } else { "Couldn't save to the USB drive, or remove the incomplete export." })
+    }
+    fail problem("Couldn't save to the USB drive: too many exports already exist on it.")
+}

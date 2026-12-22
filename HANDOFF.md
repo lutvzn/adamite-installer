@@ -384,7 +384,7 @@ Everything builds in a container, from `Containerfile.dev`. Adamite itself has n
 |---|---|
 | `./try.sh` | Opens the installer in a window, with pretend disks and a pretend `bootc` (`pretend.sh`). `PRETEND=fail`, `none` or `key` shows what happens if something is wrong |
 | `./build-iso.sh IN.iso OUT.iso` | Puts the installer on an ISO made by Adamite's `build-iso.sh` |
-| `./bench.sh` | Compares the GTK, Rune and Qt versions, with pretend disks. It takes about 10 minutes |
+| `./bench.sh` | Compares the GTK, Rune, Qt and Blood versions, with pretend disks. It takes about 15 minutes |
 | `vm/vm.sh` | Starts an ISO or the installed system in a VM without a network, and presses, taps and looks. Its first lines explain it |
 
 Build the development container, then run the checks:
@@ -422,7 +422,7 @@ installed system doesn't need the installer.
 - `src/pad.rs` and `src/keys.rs` repeat what `adamite-keyboard` does, because that one needs GTK.
 - They keep passwords in normal memory, which can be swapped out. GTK's password fields use memory that can't.
 
-`./bench.sh` builds and measures all three. On 17 December 2026, on an i7-13620H with a
+`./bench.sh` builds and measures them, and the Blood port below. On 17 December 2026, on an i7-13620H with a
 1920x1080 screen at 120 Hz, without a graphics card, with its Intel one, and with its NVIDIA one (RTX 4060 Laptop,
 NVIDIA's own driver, `GPU=/dev/dri/renderD129`):
 
@@ -457,6 +457,73 @@ first was done by deleting `~/.cache` before every start.
 Rune's release build takes over 4 minutes after any change, GTK's and Qt's less than one.
 
 The December 17 benchmark used a keyboard with pretend disks.
+
+## Blood port
+
+`blood/` is the whole installer in [Blood](https://blood-lang.org/) 0.0.19, to compare. It's an experiment: Rune stays
+the default, and nothing ships it. Its files are named after those in `src/`, with the Rust tests carried over.
+`work.blood` has the threads, `window.blood` and `view.blood` are what `src/main.rs` is.
+
+`Containerfile.blood` has the pinned compiler and `wgpu-native`, and a copy of Blood's repository with `blood/host.patch`.
+The build takes about 10 seconds. To check and test it:
+
+```sh
+podman build -t adamite-installer-blood -f Containerfile.blood .
+podman run --rm --security-opt label=disable -v "$PWD/blood:/blood/pkg/adamite" -v "$PWD/data:/blood/pkg/data:ro" \
+    adamite-installer-blood sh -c 'blood check . --all-errors && blood test .'
+```
+
+On 22 December 2026, on the same computer and screen, 5 starts each, without a graphics card and with the Intel one:
+
+| | GTK | Rune | Qt | Blood |
+|---|---|---|---|---|
+| Start (ms) | 120 / 112 | 27 / 18 | 70 / 118 | 127 / 93 |
+| Start, nothing cached (ms) | 207 / 204 | 46 / 48 | 181 / 208 | 302 / 195 |
+| Key to picture (ms) | 16 / 12 | 0.4 / 0.3 | 2.4 / 2.8 | 13 / 2.3 |
+| Memory on the first page (MB) | 67 / 54 | 48 / 36 | 83 / 107 | 171 / 66 |
+| One processor core, doing nothing (%) | 0 / 0.4 | 0.4 / 0.4 | 0.6 / 0.4 | 21 / 0.6 |
+| One processor core while installing (%) | 31 / 4 | 10 / 10 | 4 / 13 | **1244** / 10 |
+| Touch keyboard sliding (pictures a second) | 127 / 121 | 126 / 121 | 59 / 134 | 62 / 133 |
+| Progress bar (pictures a second) | 124 / 124 | 115 / 115 | 63 / 124 | 112 / 111 |
+| Program (MB) | 1.6 | 30.5 | 3.2 | 3.0 |
+| Libraries it opens (MB) | 81 / 81 | 13 / 13 | 126 / 339 | 257 / 283 |
+
+With the NVIDIA one, later that day and with the close button in Blood's:
+
+| | GTK | Rune | Qt | Blood |
+|---|---|---|---|---|
+| Start (ms) | 115 | 22 | 167 | 158 |
+| Start, nothing cached (ms) | 205 | 42 | 278 | 308 |
+| Key to picture (ms) | 10 | 9 | 4.9 | 3.9 |
+| Memory on the first page (MB) | 54 | 36 | 135 | 118 |
+| One processor core, doing nothing (%) | 0.2 | 0.4 | 0.6 | 0.6 |
+| One processor core while installing (%) | 6 | 8 | 23 | 9 |
+| Touch keyboard sliding (pictures a second) | 76 | 99 | 133 | 131 |
+| Progress bar (pictures a second) | 124 | 114 | 124 | 113 |
+| Libraries it opens (MB) | 81 | 13 | 504 | 472 |
+
+Rune's key to picture was 0.7 ms on this card on 17 December. Now single presses take from 0.1 to 11 ms, also when
+repeated. Why isn't known.
+
+**Without a graphics card it isn't usable:** Blood only draws with Vulkan, so the processor pretends to be a card, and
+the progress bar takes 12 cores.
+
+**`host.patch`** adds what Blood's window lacks on Wayland: letting go of a key, without which a tap of Enter couldn't be
+told from holding it; touch; and waking up for a file descriptor, without which it drew 60 pictures a second all the time.
+If letting go of a key was never seen, Enter and Space don't start the installation.
+
+**It can be closed,** which the others can't: with the button at the top right, or from outside as with Alt+F4. It asks
+first. Not while installing or saving, nor before the recovery key is saved. On the ISO, `gnome-kiosk` would end with it
+and leave a black screen, so that needs an answer before this could ship.
+
+What's missing or untested:
+- No screen reader: Blood tells it nothing on Linux.
+- Touch and controllers were never tried. The keyboard and a simulated mouse were, with `pretend.sh`.
+- It never touched a real or virtual disk. An erasing installation ran the same commands in the same order and wrote the
+  same files as Rust's. Installing beside Windows, manual partitions, encryption, recovery and saving to a USB drive
+  weren't compared.
+- Pulling a page with a finger doesn't scroll it, only its lists.
+- Blood calls itself an early preview that isn't for production.
 
 ## Tests it has to pass
 

@@ -1,0 +1,72 @@
+/// Running the system's programs.
+namespace adamite.run
+
+/// What went wrong, in words for the person installing.
+@derive(Eq, Show)
+pub struct Problem { pub why: str }
+
+pub struct Said { pub ok: bool, pub code: Option<u8>, pub stdout: str, pub stderr: str }
+
+/// The most a program may print. lsblk's list is a few KB.
+const LIMIT: u64 = 16777216
+
+/// Runs a program in English and waits for it. Fails only if it couldn't start or printed far too much.
+pub fn output(program: str, args: Vec<str>) -> Said needs { std.sys.Process } fails { Problem } {
+    let all: Vec<str> = ["LC_ALL=C.UTF-8", program.clone()]
+    for arg in args { all.push(arg.clone()) }
+    let out = std.sys.run_bytes(std.sys.Command {
+        program: "env", args: all, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+    }, LIMIT) catch {
+        std.sys.IoError { .. } => fail Problem { why: "$program: it couldn't be started" }
+    }
+    if out.truncated { fail Problem { why: "$program: it printed too much" } }
+    let code: Option<u8> = match out.status { .Code { code } => .Some(code), _ => .None }
+    Said {
+        ok: code == Option<u8>.Some(0), code,
+        stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr),
+    }
+}
+
+/// The same with something on its input, which never gets into a log or the list of processes.
+pub fn output_with(program: str, args: Vec<str>, input: str) -> Said needs { std.sys.Process } fails { Problem } {
+    let all: Vec<str> = ["LC_ALL=C.UTF-8", program.clone()]
+    for arg in args { all.push(arg.clone()) }
+    let out = try {
+        // Not spawn_stdin: with that, a program that closes its input ends the installer with SIGPIPE.
+        let child = std.sys.spawn_io(std.sys.Command {
+            program: "env", args: all, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+        }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+        // A program that closed its input still says why with its exit status.
+        let _ = try child.write_all(std.bytes.of_str(input))
+        child.close()?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { why: "$program: it couldn't be started" }
+    }
+    let code: Option<u8> = match out.status { .Code { code } => .Some(code), _ => .None }
+    Said { ok: code == Option<u8>.Some(0), code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+pub const LOG: str = "/run/adamite-installer.log"
+
+/// Adds a line to the log, if that's possible.
+pub fn log(line: str) needs { std.sys.Fs } {
+    let _ = try {
+        let fd = std.sys.Fs.open(LOG, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+    }
+}
+
+/// Runs a program and adds what it prints to the log. What goes to its input is never logged.
+pub fn command(program: str, args: Vec<str>, input: Option<str>) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    log("\n> $program ${std.text.join(args, " ")}")
+    // shortcut: the log gets it all at the end, share the log's descriptor if bootc's has to be followed live
+    let said = if input is .Some(text) { output_with(program, args, text)? } else { output(program, args)? }
+    let text = "${said.stdout}${said.stderr}".trim_end()
+    if !text.is_empty() { log(text) }
+    if !said.ok {
+        let first = if args.is_empty() { "" } else { args[0].clone() }
+        let how = if said.code is .Some(n) { "exit status: $n" } else { "it was stopped" }
+        fail Problem { why: "$program $first failed ($how)" }
+    }
+}

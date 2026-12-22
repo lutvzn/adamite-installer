@@ -1,0 +1,233 @@
+/// What the window keeps besides the model, and what its messages do. A port of the first half of ../src/main.rs.
+namespace adamite.window
+
+pub enum Msg {
+    /// Something asks the window to close.
+    Close
+    /// The threads found something.
+    Bell
+    Later(adamite.model.Later)
+    Press(adamite.model.Id)
+    Row(adamite.model.List, u64)
+    /// A finger or the mouse pulls what scrolls: its ID, and how far since the last time.
+    Pan { scroll: u64, dy: f32 }
+    Field(adamite.model.Field, ui.FieldChange)
+    Key(adamite.model.Key, bool)
+    KeyUp
+    Slide(adamite.model.Slider, f64)
+    SlideEnd
+    Hold(bool)
+    TouchKey { key: u64, x: f32, ns: u64 }
+    TouchMove { x: f32 }
+    TouchEnd { key: u64 }
+    TouchCancel
+    Window(ui.WindowInfo)
+    Focus(u64)
+}
+
+pub struct App {
+    pub model: adamite.model.Model
+    /// The text fields, with their carets, by `Field.index`.
+    pub fields: Vec<ui.TextField>
+    /// What passwords look like: the same, but all dots.
+    pub dots: Vec<ui.TextField>
+    pub wordmark: ui.ImageId
+    /// Whether this computer says when a key is let go. Without that, a tap of Enter could never be told from holding it.
+    key_ups: bool
+    /// Where a finger is on the touch keyboard, and when shift was last pressed.
+    key_x: f32
+    shift_ns: u64
+    /// Whether a slider is being pulled. The mouse also moves over one without pressing it.
+    pub sliding: bool
+    /// How far something is pulled, for the loop, which can scroll.
+    pub pan: Option<(u64, f32)>
+    pub pulled: f32
+    /// Whether something outside asked it to close, for the loop.
+    pub closing: bool
+    /// How much of the touch keyboard is on the screen, from 0 to 1.
+    pub slid: f32
+    /// How much of the last button is filled, from 0 to 1.
+    pub held: f32
+}
+
+/// The finger has to move this far to the next letter above a held key.
+pub const ACCENT_WIDTH: f32 = 48.0
+
+pub fn App.new(move model: adamite.model.Model) -> App {
+    let a = App {
+        model, fields: [], dots: [], wordmark: ui.ImageId.none(), key_ups: false, key_x: 0.0, shift_ns: 0, sliding: false, pan: .None, pulled: 0.0, closing: false, slid: 0.0, held: 0.0,
+    }
+    for f in adamite.model.fields() {
+        let edit = ui.TextField {}
+        edit.set(a.model.text(f))
+        a.fields.push(edit)
+        a.dots.push(ui.TextField {})
+    }
+    a
+}
+
+/// Whether a field shows dots.
+pub fn App.hides(a: App, field: adamite.model.Field) -> bool {
+    let reveal = a.model.show_password && (field == .Password || field == .Repeated)
+    field.is_secret() && !reveal
+}
+
+/// The place after this many bytes, in letters.
+priv fn letters(text: str, bytes: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(bytes, text.len()) { if ui.utf8_is_lead(text.byte(i)) { n += 1 } }
+    n
+}
+
+/// The place after this many letters, in bytes.
+priv fn bytes(text: str, letters: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if !ui.utf8_is_lead(text.byte(i)) { continue }
+        if n == letters { return i }
+        n += 1
+    }
+    text.len()
+}
+
+const DOT: str = "•"
+
+priv fn App.draw_dots(mut a: App, i: u64) {
+    let text = a.fields[i].value.clone()
+    let all = ""
+    for _ in 0..letters(text, text.len()) { all.push(DOT) }
+    let at = a.fields[i].selection
+    a.dots[i].set(all)
+    a.dots[i].select(letters(text, at.anchor) * DOT.len(), letters(text, at.caret) * DOT.len())
+}
+
+/// Typing or moving the caret in a field.
+priv fn App.change(mut a: App, field: adamite.model.Field, change: ui.FieldChange) {
+    let i = field.index()
+    let real = change.clone()
+    if a.hides(field) {
+        let text = a.fields[i].value.clone()
+        real.selection = ui.FieldSelection {
+            anchor: bytes(text, change.selection.anchor / DOT.len()), caret: bytes(text, change.selection.caret / DOT.len()),
+        }
+        real.basis = .None
+    }
+    let _ = a.fields[i].apply_change(real)
+    let text = a.fields[i].value.clone()
+    // The keys that move the caret come here too. Those are no reason to open the touch keyboard.
+    let pressed = change.operation is .Select && a.model.has_touch && !a.model.has_keyboard
+    if a.model.focus != .Field(field) || pressed { a.model.press_field(field, a.model.has_touch) }
+    a.model.edit(field, text)
+}
+
+/// Does what the model wants from the window, after anything that could change it.
+priv fn App.sync(mut a: App) {
+    let effects = a.model.effects.clone()
+    a.model.effects = []
+    for effect in effects {
+        match effect {
+            .Set(field) => a.fields[field.index()].set(a.model.text(field))
+            // Blood tells screen readers nothing on Linux yet.
+            .Announce(_, _) => {}
+            .Type(c) => a.type_in(false, c)
+            .Swap(c) => a.type_in(true, c)
+            .Backspace => a.type_in(true, 0)
+        }
+    }
+    for f in adamite.model.fields() { if f.is_secret() { a.draw_dots(f.index()) } }
+}
+
+/// What the touch keyboard typed: deletes the letter before the caret or what's selected, then adds one.
+priv fn App.type_in(mut a: App, delete: bool, c: u32) {
+    let .Field(field) = a.model.focus else { return }
+    let i = field.index()
+    if delete {
+        let _ = a.fields[i].apply_change(ui.FieldChange { operation: .Backspace, selection: a.fields[i].selection })
+    }
+    if c != 0 { let _ = a.fields[i].commit(std.text.from_scalar(c), 0) }
+    let text = a.fields[i].value.clone()
+    a.model.edit(field, text)
+}
+
+pub fn App.on(mut a: App, msg: Msg) {
+    // The question covers the page. This is for a press that was already on its way.
+    if a.model.closing && (msg is .Row(_, _) || msg is .Field(_, _) || msg is .Slide(_, _) || msg is .TouchKey { .. }) { return }
+    match msg {
+        .Close => {
+            a.closing = true
+            a.model.ask_to_close()
+        }
+        .Bell => {}
+        .Focus(_) => return
+        .Later(later) => { let _ = a.model.take(.Later(later.clone())) }
+        .Press(id) => a.model.press(id)
+        .Row(list, row) => {
+            // Pulling a list isn't choosing from it.
+            if a.pulled < 10.0 { a.model.press_row(list, row) }
+            a.pulled = 0.0
+        }
+        .Pan { scroll, dy } => {
+            a.pan = .Some((scroll, dy))
+            a.pulled += if dy < 0.0 { -dy } else { dy }
+            return
+        }
+        .Field(field, change) => a.change(field, change)
+        .Key(key, again) => {
+            let press = key == .Enter || key == .Space
+            if press && again { return }
+            if press && a.model.focus == .Start && !a.key_ups { return }
+            let _ = a.model.key(key, true)
+        }
+        .KeyUp => {
+            a.key_ups = true
+            let _ = a.model.key(.Enter, false)
+        }
+        .Slide(slider, place) => {
+            a.sliding = true
+            a.model.slide(slider, place)
+        }
+        .SlideEnd => a.sliding = false
+        .Hold(down) => a.model.hold(down)
+        .TouchKey { key, x, ns } => {
+            let keys = a.model.keys.keys()
+            if key >= keys.len() { return }
+            let shift = keys[key].what == .Shift
+            let twice = shift && a.shift_ns != 0 && ns - a.shift_ns <= 400000000
+            a.shift_ns = if shift && !twice { ns } else { 0 }
+            a.key_x = x
+            a.model.touch_key(key, twice)
+        }
+        .TouchMove { x } => {
+            let by = (x - a.key_x) / ACCENT_WIDTH
+            a.model.slide_key((if by < 0.0 { by - 0.5 } else { by + 0.5 }).to_i64())
+        }
+        .TouchEnd { key } => a.model.release_key(key)
+        .TouchCancel => {
+            // Lets go without choosing the letter above.
+            a.model.accents = .None
+            if a.model.key_down is .Some(key) { a.model.release_key(key) }
+        }
+        .Window(info) => if !info.focused { a.model.cancel_confirmation() }
+    }
+    a.sync()
+}
+
+/// After the model took in what the threads found.
+pub fn App.found(mut a: App) { a.sync() }
+
+/// What a key of a physical keyboard does. Those that a text field needs pass.
+pub fn keyboard(e: ui.InputEvent, in_text: bool) -> ui.Reply<Msg> {
+    match e.kind {
+        .KeyUp { key } => if key == .Enter || key == .Space { .Send(.KeyUp) } else { .Take }
+        .Key { key, repeat } => {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+            let k: adamite.model.Key = match key {
+                .Up => .Up, .Down => .Down, .Tab => if e.mods.shift { .BackTab } else { .Tab }, .Enter => .Enter, .Escape => .Escape,
+                .Left => if in_text { return .Pass } else { .Left }, .Right => if in_text { return .Pass } else { .Right },
+                .Space => if in_text { return .Pass } else { .Space }, _ => return .Pass,
+            }
+            .Send(.Key(k, repeat))
+        }
+        _ => .Pass
+    }
+}

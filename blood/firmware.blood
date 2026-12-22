@@ -1,0 +1,221 @@
+/// Finding and restoring firmware boot entries whose loaders are still on an EFI partition.
+/// A port of ../src/firmware.rs.
+namespace adamite.firmware
+
+const EFIVARS: str = "/sys/firmware/efi/efivars"
+const EFI_UNAVAILABLE: str = "UEFI boot entries can't be written from this session. Restart the installer in UEFI mode with firmware variables available."
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+/// BIOS installs don't create a firmware entry. In UEFI mode check the runtime services without
+/// writing a probe variable or changing the boot order.
+pub fn check_install() needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    if std.sys.Fs.exists("/sys/firmware/efi/fw_platform_size") ?? false { check_access()? }
+}
+
+pub fn check_access() needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let mounts = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+    if !writable_efivars(mounts) { fail problem(EFI_UNAVAILABLE) }
+    adamite.run.command("efibootmgr", [], .None) catch { adamite.run.Problem { .. } => fail problem(EFI_UNAVAILABLE) }
+}
+
+/// The last mount there is the one that counts.
+pub fn writable_efivars(mounts: str) -> bool {
+    let writable = false
+    for line in mounts.lines() {
+        let halves = line.split(" - ")
+        if halves.len() != 2 { continue }
+        let mount = std.text.words_views(halves[0])
+        let filesystem = std.text.words_views(halves[1])
+        if mount.len() < 6 || filesystem.len() < 3 || mount[4] != EFIVARS { continue }
+        writable = false
+        if filesystem[0] == "efivarfs" && has_rw(mount[5]) && has_rw(filesystem[2]) { writable = true }
+    }
+    writable
+}
+
+priv fn has_rw(options: str) -> bool { ",$options,".contains(",rw,") }
+
+/// A known loader on the EFI partition with no matching entry in the firmware.
+@derive(Eq, Show)
+pub struct Entry { pub label: str, pub loader: str }
+
+/// The loaders Adamite knows how to put back. The firmware label and path are a fixed pair.
+/// Adamite uses Fedora's loader path and firmware label too.
+priv fn known() -> Vec<Entry> {
+    [
+        Entry { label: "Fedora", loader: "\\EFI\\fedora\\shimx64.efi" },
+        Entry { label: "Windows Boot Manager", loader: "\\EFI\\Microsoft\\Boot\\bootmgfw.efi" },
+        Entry { label: "ubuntu", loader: "\\EFI\\ubuntu\\shimx64.efi" },
+    ]
+}
+
+@derive(Eq, Show)
+pub struct BootTarget { pub partition: u32, pub part_uuid: str, pub loader: str }
+
+/// What's missing for an EFI partition, and the partition's UUID.
+pub struct Missing { pub uuid: str, pub entries: Vec<Entry> }
+
+/// The known entries that are on this EFI partition and missing from the firmware. `mount` is a
+/// read-only mounted FAT EFI partition.
+pub fn missing(disk: adamite.disk.Disk, number: u32, mount: str) -> Missing needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    ensure_esp(disk, number)?
+    let uuid = partition_uuid(disk, number)?
+    let out = adamite.run.output("efibootmgr", ["-v"])?
+    if !out.ok { fail problem("efibootmgr -v failed: ${out.stderr.trim()}") }
+    let entries = plan(mount, number, uuid, parse_efibootmgr(out.stdout)?)?
+    Missing { uuid, entries }
+}
+
+/// Creates one missing entry with efibootmgr. It never deletes or changes another entry.
+pub fn restore(disk: adamite.disk.Disk, number: u32, entry: Entry) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    adamite.run.command("efibootmgr", restore_args(disk, number, entry)?, .None)?
+}
+
+pub fn restore_args(disk: adamite.disk.Disk, number: u32, entry: Entry) -> Vec<str> fails { adamite.run.Problem } {
+    ensure_esp(disk, number)?
+    if !known().contains(entry) { fail problem("Boot entry label doesn't match its loader.") }
+    [
+        "--quiet", "--create", "--disk", disk.path(), "--part", "$number", "--label", entry.label.clone(),
+        "--loader", entry.loader.clone(),
+    ]
+}
+
+priv fn ensure_esp(disk: adamite.disk.Disk, number: u32) fails { adamite.run.Problem } {
+    for p in disk.parts {
+        if p.number != number { continue }
+        if p.kind == "EFI System" && p.fstype == "vfat" { return }
+        fail problem("Partition $number isn't an EFI system partition.")
+    }
+    fail problem("Partition $number isn't on this disk.")
+}
+
+pub fn partition_uuid(disk: adamite.disk.Disk, number: u32) -> str needs { std.sys.Process } fails { adamite.run.Problem } {
+    let part = disk.partition(number)
+    let out = adamite.run.output("blkid", ["-c", "/dev/null", "-s", "PARTUUID", "-o", "value", part.clone()])?
+    let .Some(uuid) = canonical_uuid(out.stdout.trim()) else { fail problem("$part: no usable partition UUID") }
+    if !out.ok { fail problem("$part: no partition UUID") }
+    uuid.clone()
+}
+
+/// Parses `efibootmgr -v`. Only entries with a GPT hard-disk node and a file loader can match.
+pub fn parse_efibootmgr(text: str) -> Vec<BootTarget> fails { adamite.run.Problem } {
+    let targets: Vec<BootTarget> = []
+    let nonempty = false
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        let at = "efibootmgr -v line $n"
+        let first = line.trim()
+        if first.is_empty() || line.starts_with(" ") && (first.starts_with("dp:") || first.starts_with("data:")) { continue }
+        nonempty = true
+        if line.starts_with("BootCurrent:") || line.starts_with("BootNext:") || line.starts_with("BootOrder:")
+            || line.starts_with("Timeout:") { continue }
+        if line.len() < 10 || !line.starts_with("Boot") { fail problem("$at: unexpected line") }
+        for i in 4..8u64 { if !is_hex(line.byte(i)) { fail problem("$at: bad boot number") } }
+        if !(line.byte(8) == '*' || line.byte(8) == ' ') || line.byte(9) != ' ' { fail problem("$at: bad boot entry status") }
+        let tab = line.find("\t") ?? 0
+        if tab < 10 { fail problem("$at: missing device path") }
+        let label = line[10..tab]
+        let path = line[tab + 1..line.len()]
+        if label.is_empty() || has_control(label) { fail problem("$at: bad label") }
+        if path.is_empty() { fail problem("$at: empty device path") }
+        let hd = if path.starts_with("HD(") { 3 } else { (path.find("/HD(") ?? path.len()) + 4 }
+        if hd < path.len() {
+            if parse_hd(path[hd..path.len()], at)? is .Some(target) { targets.push(target.clone()) }
+        } else if !(path.byte(0) >= 'A' && path.byte(0) <= 'Z') || !path.contains("(") || !path.contains(")") {
+            fail problem("$at: bad device path")
+        }
+    }
+    if !nonempty { fail problem("efibootmgr -v: empty output") }
+    targets
+}
+
+priv fn parse_hd(rest: str, at: str) -> Option<BootTarget> fails { adamite.run.Problem } {
+    let close = rest.find(")") ?? rest.len()
+    if close == rest.len() { fail problem("$at: unterminated HD node") }
+    let inside = rest[0..close].clone()
+    let fields = inside.split(",")
+    let after = rest[close + 1..rest.len()].clone()
+    if fields.len() != 5 { fail problem("$at: bad HD node") }
+    let partition = adamite.user.parse_id(fields[0])
+    if partition == 0 { fail problem("$at: bad partition number") }
+    if fields[1] == "MBR" { return .None }
+    if fields[1] != "GPT" { fail problem("$at: bad HD partition type") }
+    let .Some(part_uuid) = canonical_uuid(fields[2]) else { fail problem("$at: bad GPT partition UUID") }
+    if !is_hex_number(fields[3]) || !is_hex_number(fields[4]) { fail problem("$at: bad HD start or size") }
+    let loader = ""
+    if after.starts_with("/File(") {
+        let end = after.find(")") ?? 0
+        if end == 0 { fail problem("$at: unterminated File node") }
+        loader = after[6..end].clone()
+    } else if after.starts_with("/\\") {
+        // Older efibootmgr renders the File node as the path alone.
+        loader = after[1..after.len()].clone()
+    } else {
+        return .None
+    }
+    if !valid_loader_path(loader) { fail problem("$at: bad loader path") }
+    .Some(BootTarget { partition, part_uuid: part_uuid.clone(), loader })
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() { if c < 32 || c >= 127 && c < 160 { return true } }
+    false
+}
+
+pub fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' }
+
+priv fn is_hex_number(text: str) -> bool {
+    if text.len() < 3 || text.len() > 18 || !(text.starts_with("0x") || text.starts_with("0X")) { return false }
+    for i in 2..text.len() { if !is_hex(text.byte(i)) { return false } }
+    true
+}
+
+/// In small letters, if it is one.
+pub fn canonical_uuid(text: str) -> Option<str> {
+    if text.len() != 36 { return .None }
+    for i in 0..36u64 {
+        let hyphen = i == 8 || i == 13 || i == 18 || i == 23
+        if hyphen != (text.byte(i) == '-') || !hyphen && !is_hex(text.byte(i)) { return .None }
+    }
+    .Some(std.text.ascii_lower_str(text))
+}
+
+priv fn valid_loader_path(path: str) -> bool {
+    if !path.starts_with("\\") || path.contains("/") || has_control(path) { return false }
+    let parts = path.split("\\")
+    for i in 1..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return false }
+    }
+    true
+}
+
+pub fn plan(mount: str, number: u32, part_uuid: str, firmware: Vec<BootTarget>) -> Vec<Entry> needs { std.sys.Fs } fails { adamite.run.Problem } {
+    let missing: Vec<Entry> = []
+    for entry in known() {
+        if !is_real_file(mount, entry.loader)? { continue }
+        let present = false
+        for t in firmware {
+            if t.partition == number && t.part_uuid == std.text.ascii_lower_str(part_uuid)
+                && std.text.ascii_lower_str(t.loader) == std.text.ascii_lower_str(entry.loader) { present = true }
+        }
+        if !present { missing.push(entry.clone()) }
+    }
+    missing
+}
+
+/// Whether the loader beneath `mount` is a regular file with no symlink in any component.
+priv fn is_real_file(mount: str, loader: str) -> bool needs { std.sys.Fs } fails { adamite.run.Problem } {
+    let path = mount.clone()
+    let parts = loader.split("\\")
+    for i in 1..parts.len() {
+        path.push("/${parts[i]}")
+        let found = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { kind, .. } => if kind == .NotFound { return false } else { fail problem("$path: it couldn't be read") }
+        }
+        if i + 1 == parts.len() { return found.kind is .File }
+        if !(found.kind is .Dir) { return false }
+    }
+    false
+}

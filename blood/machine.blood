@@ -1,0 +1,66 @@
+/// What the installer has to know about the PC before it asks anything. A port of ../src/machine.rs.
+namespace adamite.machine
+
+/// The installer runs from memory. Installing takes about 1.5 GB of it.
+const MIN_MEMORY_KB: u64 = 3500000
+/// Universal Blue's key, which signs Adamite's kernel.
+pub const KEY: str = "/usr/share/adamite-installer/ublue.der"
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").trim() }
+
+pub fn enough_memory() -> bool needs { std.sys.Fs } {
+    // Without an answer, trying is better than refusing.
+    (memory(read("/proc/meminfo")) ?? MIN_MEMORY_KB) >= MIN_MEMORY_KB
+}
+
+pub fn memory(info: str) -> Option<u64> {
+    for line in info.lines() {
+        if line.starts_with("MemTotal:") {
+            let kb = line.replace("MemTotal:", "").replace(" kB", "")
+            return try { Option<u64>.Some(std.num.parse_u64(kb.trim())?) } catch {
+                std.Malformed { .. } => .None, std.Overflow { .. } => .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Whether there's a TPM 2.0, which can unlock an encrypted disk at boot.
+pub fn has_tpm2() -> bool needs { std.sys.Fs } { read("/sys/class/tpm/tpm0/tpm_version_major") == "2" }
+
+/// Whether the PC would refuse to start Adamite: Secure Boot is on, and it doesn't trust the key.
+pub fn refuses_adamite() -> bool needs { std.sys.Process } {
+    let state = mokutil(["--sb-state"])
+    is_on(state) && !is_enrolled(mokutil(["--test-key", KEY]))
+}
+
+priv fn mokutil(args: Vec<str>) -> str needs { std.sys.Process } {
+    try {
+        let said = adamite.run.output("mokutil", args)?
+        "${said.stdout}${said.stderr}"
+    } catch { adamite.run.Problem { .. } => "" }
+}
+
+pub fn is_on(state: str) -> bool { state.contains("SecureBoot enabled") }
+
+pub fn is_enrolled(key: str) -> bool { key.contains("is already enrolled") }
+
+@derive(Copy, Eq, Show)
+pub struct Battery { pub percent: u8, pub plugged_in: bool }
+
+pub fn Battery.is_low(b: Battery) -> bool { b.percent < 30 && !b.plugged_in }
+
+pub fn battery() -> Option<Battery> needs { std.sys.Fs } { battery_in("/sys/class/power_supply") }
+
+pub fn battery_in(folder: str) -> Option<Battery> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? []
+    for entry in entries {
+        let at = "$folder/${entry.name}"
+        // Controllers and mice have the scope "Device".
+        if read("$at/type") != "Battery" || read("$at/scope") == "Device" { continue }
+        let percent = std.num.parse_u64(read("$at/capacity")) ?? 256
+        if percent > 255 { continue }
+        return .Some(Battery { percent: percent.to_u8(), plugged_in: read("$at/status") != "Discharging" })
+    }
+    .None
+}

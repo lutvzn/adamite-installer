@@ -1,0 +1,210 @@
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index a5e15a5..08a6127 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -529,6 +529,14 @@ UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
+     key_down_repeat(s, key, false);
+ }
+ 
++// A released key, by the code its press had.
++UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
++    if (!s->xkb_st) return;
++    int32_t code = named_key_code(xkb_state_key_get_one_sym(s->xkb_st, key));
++    if (code == 0) code = (int32_t)xkb_state_key_get_utf32(s->xkb_st, key);
++    if (code > 0) push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = xkb_mods(s->xkb_st), .a = code, .t_ns = mono_ns() });
++}
++
+ #ifdef UI_LINUX_SHELL_UNITY
+ #include "wayland_linux.c"
+ #include "x11_linux.c"
+@@ -633,6 +641,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
+         s->custom_headless = true;
+     }
+     s->wake_fds[0] = -1;
++    s->watch_fd = -1;
+     s->wake_fds[1] = -1;
+     ui_shell_core_init(&s->core, !start_hidden);
+     atomic_init(&s->dead, false);
+@@ -1611,11 +1620,28 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
+     return 0u;
+ #endif
+ }
++// One descriptor per Wayland window, so the watch is the window's own number. wayland_wait polls it.
+ uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
+-    (void)host; (void)fd; (void)event_kind; return 0u;
++    BORROW_SHELL(s, host);
++    if (!s || s->dead || !s->wl_dpy || fd < 0 || s->watch_fd >= 0) return 0u;
++    s->watch_fd = fd;
++    s->watch_kind = event_kind;
++    s->watch_armed = true;
++    return host;
++}
++uint64_t blood_ui_rearm_fd(uint64_t watch) {
++    BORROW_SHELL(s, watch);
++    if (!s || s->dead || s->watch_fd < 0) return 0u;
++    s->watch_armed = true;
++    return 1u;
++}
++uint64_t blood_ui_unwatch_fd(uint64_t watch) {
++    BORROW_SHELL(s, watch);
++    if (!s || s->watch_fd < 0) return 0u;
++    s->watch_fd = -1;
++    s->watch_armed = false;
++    return 1u;
+ }
+-uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
+-uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
+ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
+     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
+ }
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index 32490e5..2a683ad 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -130,6 +130,12 @@ typedef struct LinuxShell {
+     uint32_t              wl_seat_ver;
+     struct wl_keyboard   *wl_kbd;
+     struct wl_pointer    *wl_ptr;
++    struct wl_touch      *wl_tch;
++    int32_t               touch_id;
++    bool                  touch_down;
++    int32_t               watch_fd;
++    uint32_t              watch_kind;
++    bool                  watch_armed;
+     struct wl_output     *wl_out[MAX_OUTPUTS];
+     int32_t               out_x[MAX_OUTPUTS];
+     int32_t               out_y[MAX_OUTPUTS];
+@@ -259,6 +265,7 @@ UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
+ UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
+ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
+ UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
++UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);
+ UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
+ UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
+ #if UI_LINUX_HAS_TEXT_INPUT
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 13b292b..1475feb 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -415,8 +415,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
+             s->rep_key = kc;
+             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
+         }
+-    } else if (s->rep_active && s->rep_key == kc) {
+-        s->rep_active = false;
++    } else {
++        if (s->rep_active && s->rep_key == kc) s->rep_active = false;
++        key_up(s, kc);
+     }
+ }
+ static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+@@ -487,6 +488,59 @@ static const struct wl_pointer_listener ptr_l = {
+     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,
+ };
+ 
++// The newest finger is the pointer. Another one landing lets go of the last, so fast typing with two thumbs works.
++static void touch_at(LinuxShell *s, wl_fixed_t x, wl_fixed_t y) {
++    double us = (double)ui_scale_of(s);
++    s->ptr_x = wl_fixed_to_double(x) / us;
++    s->ptr_y = wl_fixed_to_double(y) / us;
++}
++static void touch_down(void *d, struct wl_touch *w, uint32_t ser, uint32_t t, struct wl_surface *sf, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++    (void)w; (void)t; (void)sf;
++    LinuxShell *s = d;
++    if (s->touch_down) push_point(s, EV_UP, s->ptr_x, s->ptr_y);
++    wl_clip_set_serial(s, ser);
++    touch_at(s, x, y);
++    s->touch_id = id;
++    s->touch_down = true;
++    push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
++    push_point(s, EV_DOWN, s->ptr_x, s->ptr_y);
++}
++static void touch_up(void *d, struct wl_touch *w, uint32_t ser, uint32_t t, int32_t id) {
++    (void)w; (void)ser; (void)t;
++    LinuxShell *s = d;
++    if (!s->touch_down || s->touch_id != id) return;
++    s->touch_down = false;
++    push_point(s, EV_UP, s->ptr_x, s->ptr_y);
++}
++static void touch_motion(void *d, struct wl_touch *w, uint32_t t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++    (void)w; (void)t;
++    LinuxShell *s = d;
++    if (!s->touch_down || s->touch_id != id) return;
++    touch_at(s, x, y);
++    push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
++}
++static void touch_frame(void *d, struct wl_touch *w) { (void)d; (void)w; }
++// Lets go away from everything, so nothing gets pressed.
++static void touch_cancel(void *d, struct wl_touch *w) {
++    (void)w;
++    LinuxShell *s = d;
++    if (!s->touch_down) return;
++    s->touch_down = false;
++    push_point(s, EV_MOVE, -10000.0, -10000.0);
++    push_point(s, EV_UP, -10000.0, -10000.0);
++}
++static const struct wl_touch_listener touch_l = {
++    .down = touch_down, .up = touch_up, .motion = touch_motion, .frame = touch_frame, .cancel = touch_cancel,
++};
++
++static void release_wl_touch(LinuxShell *s) {
++    if (!s->wl_tch) return;
++    touch_cancel(s, s->wl_tch);
++    if (s->wl_seat_ver >= 3u) wl_touch_release(s->wl_tch);
++    else wl_touch_destroy(s->wl_tch);
++    s->wl_tch = NULL;
++}
++
+ static void release_wl_keyboard(LinuxShell *s) {
+     if (!s->wl_kbd) return;
+     if (s->wl_seat_ver >= 3u) wl_keyboard_release(s->wl_kbd);
+@@ -520,6 +574,14 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
+     } else if (s->wl_ptr) {
+         release_wl_pointer(s);
+     }
++    if (!s->ignores_mouse && (caps & WL_SEAT_CAPABILITY_TOUCH)) {
++        if (!s->wl_tch) {
++            s->wl_tch = wl_seat_get_touch(seat);
++            if (s->wl_tch) wl_touch_add_listener(s->wl_tch, &touch_l, s);
++        }
++    } else if (s->wl_tch) {
++        release_wl_touch(s);
++    }
+ }
+ static void seat_name(void *d, struct wl_seat *seat, const char *name) { (void)d; (void)seat; (void)name; }
+ static const struct wl_seat_listener seat_l = { .capabilities = seat_caps, .name = seat_name };
+@@ -772,6 +834,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
+     release_wl_keyboard(s);
+     release_wl_pointer(s);
++    release_wl_touch(s);
+     if (s->wl_seat) {
+         if (s->wl_seat_ver >= 5u) wl_seat_release(s->wl_seat);
+         else wl_seat_destroy(s->wl_seat);
+@@ -909,17 +972,23 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
+         }
+         wl_events |= POLLOUT;
+     }
+-    struct pollfd pfds[2] = {
++    // poll() skips descriptors below 0.
++    struct pollfd pfds[3] = {
+         { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events },
+         { .fd = s->wake_fds[0], .events = POLLIN },
++        { .fd = s->watch_armed ? s->watch_fd : -1, .events = POLLIN },
+     };
+-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
++    nfds_t nfds = 3u;
+     int n = poll(pfds, nfds, timeout);
+     if (n < 0) {
+         wl_display_cancel_read(s->wl_dpy);
+         return errno == EINTR;
+     }
+-    if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
++    if (pfds[1].revents & POLLIN) drain_wake(s);
++    if (pfds[2].revents) {
++        s->watch_armed = false;
++        push(s, (HostEvent){ .kind = s->watch_kind, .a = s->watch_fd, .t_ns = mono_ns() });
++    }
+     if (n > 0 && (pfds[0].revents & POLLIN)) return wl_display_read_events(s->wl_dpy) >= 0;
+     wl_display_cancel_read(s->wl_dpy);
+     // A hung-up display reports readable forever: the caller quits instead of polling it again.

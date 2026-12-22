@@ -1,0 +1,341 @@
+/// The pages and what they say. A port of ../src/words.rs.
+namespace adamite.words
+
+/// How long the last button has to be held, in milliseconds. A stray tap must not erase a disk.
+pub const HOLD: u64 = 2000
+
+pub const INTRO: str = "Install Adamite on a whole disk or next to another system, or recover an existing installation. Nothing changes before you have answered a few questions and confirmed the last one."
+pub const WAIT: str = "This takes a few minutes. Don't turn off the device or take out the USB stick."
+pub const TAKE_OUT: str = "Press Restart, and take out the USB stick as soon as the screen turns black. Next to another system, choose it or Adamite in the menu that shows when the device starts."
+pub const KEEP_KEY: str = "Write it down or take a photo of it, and keep it somewhere safe. Adamite asks for it when the TPM chip doesn't unlock the disk, for example after a firmware update or in another device. Without it, your files are lost then."
+pub const KEY_SAVED: str = "I’ve saved my recovery key somewhere safe."
+pub const SAVE_KEY: str = "The recovery key will be saved as plain text. Anyone with this file can unlock your disk. Keep the drive safe."
+pub const SAVE_LOG: str = "The log includes installation steps and known errors. It leaves out passwords, recovery keys and device identifiers."
+pub const REMEMBER_WIFI: str = "Save the current Wi-Fi connection and its password in Adamite and reconnect automatically."
+pub const NOTHING_YET: str = "Nothing has been installed. You can start again at any time."
+pub const OFFLINE: str = "Install from this USB stick instead of downloading. Experimental, but works offline."
+pub const ENCRYPT: str = "Encrypt Adamite. This device's TPM chip unlocks it when it starts, so nobody who takes the disk out can read your files. You get a recovery key at the end."
+pub const REUSE_HOME: str = "Reuse for /home"
+pub const NO_WIFI: str = "No Wi-Fi networks found. Connect a cable, or go on without the internet."
+pub const NO_DISK: str = "No disk that Adamite can use. It needs one with at least 32 GB that can be erased."
+pub const SECURE_BOOT: str = "Secure Boot is on, and this device doesn't trust Adamite's key. After installing, it won't start Adamite until you turn Secure Boot off in the firmware settings."
+
+/// The ways to use the installer, and how.
+pub fn controls() -> Vec<(str, str)> {
+    [
+        ("Touch", "Tap what you want. A keyboard opens for typing."),
+        ("Controller", "Move with the D-pad, choose with A, go back with B."),
+        ("Keyboard", "Move with Tab and the arrow keys, choose with Enter."),
+    ]
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Page {
+    Welcome, Network, Keyboard, TimeZone, Disk, Space
+    /// Partitioning by hand, after Space. Not counted as a question of its own.
+    Partitions
+    /// How much room Adamite gets next to Windows, after Space. Not counted either.
+    Size
+    User, Confirm, Installing, Done, Failed
+}
+
+/// The questions, in their order.
+pub fn questions() -> Vec<Page> { [.Welcome, .Network, .Keyboard, .TimeZone, .Disk, .Space, .User, .Confirm] }
+
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .Welcome => "Install Adamite", .Network => "Internet", .Keyboard => "Physical keyboard", .TimeZone => "Time zone",
+        .Disk => "Disk", .Space => "Installation and recovery", .Partitions => "Partitions", .Size => "Room for Adamite",
+        .User => "Your user", .Confirm => "Ready to install", .Installing => "Installing Adamite",
+        .Done => "Adamite is installed", .Failed => "Adamite wasn't installed",
+    }
+}
+
+/// What the page is for, where that takes more than its title.
+pub fn Page.about(p: Page) -> str {
+    match p {
+        .Network => "Connecting is recommended, but not necessary. With the internet, the newest Adamite is downloaded while installing. Without it, Adamite is copied from this USB stick instead.",
+        .Keyboard => "Only for a keyboard that you connect or that's built in. The touch keyboard doesn't change.",
+        .TimeZone => "Choose a city near you, with the same time.",
+        .Disk => "Choose the disk to install to or recover.",
+        .Space => "Choose how to install or recover Adamite. The options depend on what's on the disk.",
+        .Partitions => "Choose a partition or free space, then what to do with it. Nothing changes before you install.",
+        .Size => "Move the slider to choose how much room Adamite gets. The rest stays as it is.",
+        _ => "",
+    }
+}
+
+/// The question `by` further. None past the ends, and for pages that aren't one.
+pub fn Page.step(p: Page, by: i64) -> Option<Page> {
+    let all = questions()
+    for i in 0..all.len() {
+        if all[i] != p { continue }
+        let to = i.to_i64() + by
+        return if to < 0 || to >= all.len().to_i64() { .None } else { .Some(all[to.to_u64()]) }
+    }
+    .None
+}
+
+pub fn operation_title(page: Page, recovers: bool) -> str {
+    if recovers {
+        match page {
+            .Confirm => return "Review recovery", .Installing => return "Recovering the system",
+            .Done => return "Recovery complete", .Failed => return "Recovery failed", _ => {}
+        }
+    }
+    page.title()
+}
+
+pub fn done_words(recovers: bool) -> str {
+    if recovers {
+        "Restart and remove the installer USB drive as the screen goes black. Check that the system starts normally."
+    } else { TAKE_OUT }
+}
+
+/// What a new partition can be: its name, its filesystem (None for Adamite's), and whether it's for EFI.
+pub fn kinds() -> Vec<(str, Option<adamite.editor.Fs>, bool)> {
+    [
+        ("Adamite", .None, false), ("EFI", .Some(.Fat), true), ("btrfs", .Some(.Btrfs), false),
+        ("ext4", .Some(.Ext4), false), ("FAT", .Some(.Fat), false), ("NTFS", .Some(.Ntfs), false),
+    ]
+}
+
+/// A disk in one line. The end of the serial number tells two equal ones apart.
+pub fn describe(disk: adamite.disk.Disk) -> str {
+    let model = if disk.model.is_empty() { "Disk without a name" } else { disk.model.clone() }
+    let kind = match disk.kind { .Internal => "internal", .Usb => "USB", .SdCard => "SD card" }
+    let letters: Vec<str> = []
+    for c in disk.serial.chars() {
+        let one = ""
+        one.push_char(c)
+        letters.push(one)
+    }
+    let end = ""
+    for i in adamite.editor.less(letters.len(), 6)..letters.len() { end.push(letters[i]) }
+    let serial = if end.is_empty() { "" } else { ", serial number …$end" }
+    "$model, ${adamite.disk.size(disk.size)}, $kind$serial"
+}
+
+pub fn contents(disk: adamite.disk.Disk) -> str {
+    let linux = false
+    let locked = false
+    for p in disk.parts {
+        if p.fstype == "ext4" || p.fstype == "btrfs" || p.fstype == "xfs" || p.fstype == "f2fs" { linux = true }
+        if p.fstype == "crypto_LUKS" { locked = true }
+    }
+    let found: Vec<str> = []
+    if disk.windows { found.push("Windows") }
+    if linux { found.push("Linux") }
+    if locked { found.push("an encrypted partition") }
+    if found.is_empty() {
+        if disk.partitions == 0 { return "Empty" }
+        return if disk.partitions == 1 { "Has 1 partition on it" } else { "Has ${disk.partitions} partitions on it" }
+    }
+    let last = found.pop() ?? ""
+    if found.is_empty() { "Has $last on it" } else { "Has ${std.text.join(found, ", ")} and $last on it" }
+}
+
+priv fn neighbor(way: adamite.beside.Beside) -> str { if way.next_to is .Some(n) { n.clone() } else { "Windows" } }
+
+/// The way with the most room, in the list of ways to install.
+priv fn room_words(way: adamite.beside.Beside, spent: u64) -> (str, str) {
+    let most = adamite.disk.size(way.size - spent)
+    if way.shrink.is_none() { return ("In the free space", "Up to $most for Adamite. Nothing else on the disk changes.") }
+    let name = neighbor(way)
+    ("Next to $name", "$name gets smaller, and you choose how much room Adamite gets: up to $most.")
+}
+
+/// A way to install, in a heading and a line, for the summary.
+priv fn beside_words(disk: Option<adamite.disk.Disk>, way: adamite.beside.Beside, spent: u64) -> (str, str) {
+    let adamite_gets = adamite.disk.size(way.size - spent)
+    let .Some(s) = way.shrink else {
+        return ("In the free space, with $adamite_gets for Adamite", "Nothing else on the disk changes.")
+    }
+    let was = ""
+    if disk is .Some(d) { for p in d.parts { if p.number == s.number { was = " from ${adamite.disk.size(p.size)}" } } }
+    let name = neighbor(way)
+    ("Next to $name, with $adamite_gets for Adamite", "$name shrinks$was to ${adamite.disk.size(s.size)}.")
+}
+
+/// A way to install, in the list of them.
+pub fn how_words(disk: adamite.disk.Disk, how: adamite.install.How, spent: u64) -> (str, str) {
+    match how {
+        .Recover(action) => action.words(),
+        .Beside(way) => room_words(way, spent),
+        .Manual(_) => (
+            "Change the partitions yourself",
+            "Delete, make and resize partitions, and choose where Adamite goes. Nothing changes before you install.",
+        ),
+        .Erase => {
+            let what = if disk.windows { "Windows and everything else on it is lost." } else { "Everything on it is lost." }
+            ("Erase the whole disk", "Adamite gets all ${adamite.disk.size(disk.size)}. $what")
+        }
+    }
+}
+
+/// What gets smaller for Adamite. Empty if nothing does.
+pub fn smaller(how: Option<adamite.install.How>) -> str {
+    if how is .Some(h) { if h is .Beside(way) { if way.shrink.is_some() { return neighbor(way) } } }
+    ""
+}
+
+pub fn reuses_home(how: Option<adamite.install.How>) -> bool {
+    if how is .Some(h) { if h is .Manual(layout) { return layout.home_partition().is_some() } }
+    false
+}
+
+pub fn recovers(how: Option<adamite.install.How>) -> bool { if how is .Some(h) { h.recovers() } else { false } }
+
+pub fn encryption_words(how: Option<adamite.install.How>, encrypts: bool) -> str {
+    if reuses_home(how) {
+        "None. The reused /home partition stays unencrypted. Adamite will also be installed without encryption."
+    } else if encrypts {
+        "With this device's TPM chip, and a recovery key you get at the end."
+    } else {
+        "None. Anyone who has the disk can read your files."
+    }
+}
+
+priv fn home_requirements(layout: adamite.editor.Layout) -> str {
+    let .Some(home) = layout.home_partition() else { return "" }
+    let words = "\nUse the existing home folder's username and numeric user and group IDs (UID and GID). Adamite keeps its ownership."
+    if home.fstype == "btrfs" { words.push(" The home folder must be in the Btrfs partition's default subvolume.") }
+    words
+}
+
+pub fn partition_note(layout: adamite.editor.Layout) -> str {
+    let words = if layout.check() is .Some(why) { why.clone() } else { "Ready. Choose Next to go on." }
+    "$words${home_requirements(layout)}"
+}
+
+/// The last warning, and what the last button says.
+pub fn last_words(how: Option<adamite.install.How>, disk: Option<adamite.disk.Disk>) -> (str, str) {
+    let name = smaller(how)
+    if !name.is_empty() {
+        let more = if name == "Windows" { " Windows checks its disk once when it starts next, which is normal." } else { "" }
+        return (
+            "$name will be made smaller. Back up your files first: if the power goes off meanwhile, they can be lost.$more",
+            "Hold to make $name smaller and install",
+        )
+    }
+    if how is .Some(h) {
+        match h {
+            .Recover(action) => return (action.words().1, "Hold to start recovery"),
+            .Beside(_) => return ("Nothing else on this disk changes.", "Hold to install"),
+            .Manual(_) => return (
+                "The partitions change as listed below. What's on a partition that's deleted or erased is lost. Back up your files first: if the power goes off meanwhile, more can be lost.",
+                "Hold to change the partitions and install",
+            ),
+            .Erase => {}
+        }
+    }
+    let windows = if disk is .Some(d) { d.windows } else { false }
+    let what = if windows { "Windows and everything else" } else { "Everything" }
+    ("$what on this disk will be erased. There's no way back.", "Hold to erase the disk and install")
+}
+
+/// The chosen way, in the summary.
+pub fn chosen_words(disk: Option<adamite.disk.Disk>, how: adamite.install.How, spent: u64) -> str {
+    match how {
+        .Recover(action) => action.words().0,
+        .Beside(way) => {
+            let words = beside_words(disk, way, spent)
+            "${words.0}. ${words.1}"
+        }
+        .Manual(layout) => {
+            let words = "Partitioned by hand:"
+            for change in layout.describe() { words.push("\n• $change") }
+            words.push(home_requirements(layout))
+            words
+        }
+        .Erase => "Erase the whole disk",
+    }
+}
+
+/// What the progress page says at a step.
+pub fn step_words(how: adamite.install.How, step: adamite.recovery.Step) -> str {
+    if how is .Recover(action) {
+        return match step {
+            .Checking => "Checking the disk and recovery options",
+            .Finishing => "Finishing recovery",
+            _ => action.words().0,
+        }
+    }
+    match step {
+        .Checking => "Checking the installation source and disk",
+        .MakingRoom => {
+            let name = smaller(.Some(how.clone()))
+            if !name.is_empty() { "Making $name smaller" } else if how is .Manual(_) { "Changing the partitions" } else { "Making room for Adamite" }
+        }
+        .Copying => if how == .Erase { "Erasing the disk and copying Adamite" } else { "Copying Adamite" }
+        .SettingUp => "Setting up your user",
+        .Finishing => "Finishing",
+    }
+}
+
+/// These numbers describe the download alone. Other installation steps have no known total.
+pub fn download_words(d: adamite.progress.Download) -> Option<(f64, str)> {
+    if d.total == 0 || d.done > d.total { return .None }
+    // Dividing first keeps the largest images from overflowing.
+    let percent = if d.total > 1000000000000000 { d.done / (d.total / 100) } else { 100 * d.done / d.total }
+    let label = "Downloading Adamite: $percent% (${adamite.disk.size(d.done)} of ${adamite.disk.size(d.total)})"
+    let speed = d.bytes_per_second ?? 0
+    if speed > 0 {
+        let seconds = (d.total - d.done + speed - 1) / speed
+        let tenths = (speed + 50000) / 100000
+        label.push(" · ${tenths / 10}.${tenths % 10} MB/s")
+        if seconds >= 60 { label.push(" · about ${(seconds + 59) / 60} min left") } else if seconds > 0 { label.push(" · about $seconds s left") }
+    }
+    .Some((d.done.to_f64() / d.total.to_f64(), label))
+}
+
+/// A partition's color in the list and the bar, as 0xRRGGBBAA.
+pub fn color(layout: adamite.editor.Layout, item: adamite.editor.Item) -> u32 {
+    let .Slot(i) = item else { return 0xffffff14 }
+    let slot = layout.slots[i]
+    if layout.is_root(slot) { return 0x40e0d1ff }
+    if layout.is_esp(slot) { return 0xe6a633ff }
+    let fs = layout.fstype(slot)
+    if fs == "ntfs" || fs == "NTFS" { return 0x5485dbff }
+    if fs == "btrfs" || fs == "ext4" || fs == "xfs" { 0x80b861ff } else { 0x8c8c99ff }
+}
+
+/// A partition or free space, in the list of them.
+pub fn part_words(layout: adamite.editor.Layout, item: adamite.editor.Item) -> (str, str) {
+    let i: u64 = match item {
+        .Free { size, .. } => return ("Free space", adamite.disk.size(size)),
+        .Slot(i) => i,
+    }
+    let slot = layout.slots[i]
+    let part = layout.part(slot)
+    let title = "New partition"
+    let was = slot.size
+    if part is .Some(p) {
+        was = p.size
+        let name = if p.label.is_empty() { p.kind.clone() } else { p.label.clone() }
+        title = if name.is_empty() { "Partition ${p.number}" } else { "Partition ${p.number}: $name" }
+    }
+    let fs = layout.fstype(slot)
+    let about: Vec<str> = [if fs.is_empty() { "No filesystem" } else { fs }, adamite.disk.size(slot.size)]
+    if was != slot.size { about.push("was ${adamite.disk.size(was)}") }
+    if layout.is_root(slot) {
+        about.push("Adamite goes here")
+    } else if layout.is_esp(slot) {
+        about.push("EFI")
+    } else if layout.is_home(slot) {
+        about.push("Reused for /home · Resize unavailable")
+    }
+    if slot.number.is_some() && slot.format.is_some() { about.push("Will be erased") }
+    (title, std.text.join(about, " · "))
+}
+
+/// How strong a network is, from 0 to 3.
+pub fn bars(wifi: adamite.network.Wifi) -> u64 {
+    if wifi.signal >= 75 { 3 } else if wifi.signal >= 50 { 2 } else if wifi.signal >= 25 { 1 } else { 0 }
+}
+
+pub fn wifi_words(wifi: adamite.network.Wifi, connected: bool) -> str {
+    let strengths: Vec<str> = ["Weak signal", "Fair signal", "Good signal", "Strong signal"]
+    let open = if wifi.secured { "Needs a password" } else { "Open" }
+    "${if connected { "Connected · " } else { "" }}${strengths[bars(wifi)]} · $open"
+}

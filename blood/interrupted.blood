@@ -1,0 +1,127 @@
+/// A durable marker for the EFI partition-type switch next to another Fedora. A port of ../src/interrupted.rs.
+///
+/// Adamite's new EFI partition is FAT, so the marker stays across reboots and power loss. It records
+/// only the partition numbers and PARTUUIDs: no device paths, and nothing secret.
+namespace adamite.interrupted
+
+const MARKER: str = ".adamite-efi-switch"
+const MAX_MARKER: u64 = 256
+
+@derive(Eq, Show)
+pub struct Marker { pub original: u32, pub original_partuuid: str, pub esp_partuuid: str }
+
+priv fn problem(why: str) -> adamite.run.Problem { adamite.run.Problem { why: why.clone() } }
+
+/// Writes the marker on Adamite's new EFI partition, synced before the original EFI partition's type
+/// is changed. `new_esp` must be the full by-diskseq partition path on `disk`.
+pub fn record(disk: adamite.disk.Disk, original: u32, new_esp: str, mount: str) needs { std.sys.Process, std.sys.Fs } fails { adamite.run.Problem } {
+    let new = partition_number(disk, new_esp)
+    let first = adamite.firmware.partition_uuid(disk, original)?
+    let second = adamite.firmware.partition_uuid(disk, new)?
+    write_marker(mount, checked(disk, original, new, first, second)?)?
+}
+
+/// The marker for these two partitions, if they can be told apart. The new partition may be newer than a
+/// snapshot of the disk, so only the original is looked for.
+pub fn checked(disk: adamite.disk.Disk, original: u32, new: u32, first: str, second: str) -> Marker fails { adamite.run.Problem } {
+    if new == 0 { fail problem("Adamite's EFI partition isn't a partition of this disk.") }
+    if original == new { fail problem("Adamite's EFI partition can't be the original EFI partition.") }
+    if part(disk, original).is_none() { fail problem("Partition $original isn't on this disk.") }
+    if !valid(first) || !valid(second) { fail problem("An EFI partition has no PARTUUID.") }
+    if first == second { fail problem("The two EFI partitions have the same PARTUUID.") }
+    Marker { original, original_partuuid: first.clone(), esp_partuuid: second.clone() }
+}
+
+/// Removes the marker and syncs the directory, after the original EFI partition has its type back.
+pub fn clear(mount: str) needs { std.sys.Fs } fails { adamite.run.Problem } {
+    try { std.sys.Fs.remove("$mount/$MARKER")? } catch {
+        std.sys.IoError { kind, .. } => if kind != .NotFound { fail problem("$mount/$MARKER: it couldn't be removed") }
+    }
+    sync(mount)?
+}
+
+/// The original EFI partition number, if an interrupted switch left a valid marker on the new EFI
+/// partition mounted at `mount`. It only reads identifiers and checks the current disk state.
+pub fn pending(disk: adamite.disk.Disk, esp: u32, mount: str) -> Option<u32> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(marker) = read_marker(mount) else { return .None }
+    let first = adamite.firmware.partition_uuid(disk, marker.original) ?? ""
+    let second = adamite.firmware.partition_uuid(disk, esp) ?? ""
+    if matches(disk, esp, marker, first, second) { .Some(marker.original) } else { .None }
+}
+
+/// Whether the disk is as the marker says.
+pub fn matches(disk: adamite.disk.Disk, esp: u32, marker: Marker, first: str, second: str) -> bool {
+    if marker.original == esp { return false }
+    let .Some(old) = part(disk, marker.original) else { return false }
+    let .Some(new) = part(disk, esp) else { return false }
+    // Also accept a switch that stopped after restoring the type but before clearing the marker.
+    (old.kind == "Linux filesystem" || old.kind == "EFI System") && old.fstype == "vfat"
+        && new.kind == "EFI System" && new.fstype == "vfat"
+        && std.text.ascii_lower_str(marker.original_partuuid) == first
+        && std.text.ascii_lower_str(marker.esp_partuuid) == second
+}
+
+priv fn part(disk: adamite.disk.Disk, number: u32) -> Option<adamite.disk.Part> {
+    for p in disk.parts { if p.number == number { return .Some(p.clone()) } }
+    .None
+}
+
+/// 0 if it isn't one of this disk's.
+pub fn partition_number(disk: adamite.disk.Disk, path: str) -> u32 {
+    let number = std.text.strip_prefix(path, "${disk.path()}-part") ?? ""
+    if number.starts_with("0") { 0 } else { adamite.user.parse_id(number) }
+}
+
+priv fn valid(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = std.text.ascii_lower(id.byte(i))
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { return false }
+    }
+    true
+}
+
+pub fn encode(m: Marker) -> str {
+    "adamite-efi-switch 1 ${m.original} ${m.original_partuuid} ${m.esp_partuuid}\n"
+}
+
+pub fn parse(text: str) -> Option<Marker> {
+    // The final newline is written last, so a truncated marker is never accepted.
+    if text.len() > MAX_MARKER || !text.ends_with("\n") { return .None }
+    let line = text[0..text.len() - 1].clone()
+    if line.contains("\n") || line.contains("\r") { return .None }
+    let fields = line.split(" ")
+    if fields.len() != 5 || fields[0] != "adamite-efi-switch" || fields[1] != "1" { return .None }
+    let original = if fields[2].starts_with("0") { 0 } else { adamite.user.parse_id(fields[2]) }
+    if original == 0 || !valid(fields[3]) || !valid(fields[4]) || fields[3] == fields[4] { return .None }
+    .Some(Marker { original, original_partuuid: fields[3].clone(), esp_partuuid: fields[4].clone() })
+}
+
+pub fn write_marker(mount: str, marker: Marker) needs { std.sys.Fs } fails { adamite.run.Problem } {
+    let path = "$mount/$MARKER"
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => fail problem("$path: it couldn't be made") }
+    let written = try {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(encode(marker)))?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(mount))?
+    }
+    if written.is_err() {
+        // Don't leave a partial marker behind if writing or syncing it failed.
+        let _ = try std.sys.Fs.remove(path)
+        let _ = try sync(mount)
+        fail problem("$path: it couldn't be written")
+    }
+}
+
+pub fn read_marker(mount: str) -> Option<Marker> needs { std.sys.Fs } {
+    try { parse(std.sys.Fs.read_regular_bounded_nofollow("$mount/$MARKER", MAX_MARKER)?.to_str()?) } catch {
+        std.sys.IoError { .. } => .None, std.Malformed { .. } => .None,
+    }
+}
+
+priv fn sync(mount: str) needs { std.sys.Fs } fails { adamite.run.Problem } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(mount)) catch {
+        std.sys.IoError { .. } => fail problem("$mount: it couldn't be synced")
+    }
+}

@@ -1,0 +1,18 @@
+/// The test of ../src/progress.rs.
+namespace adamite.progress
+
+test "counts partial and finished blobs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("adamite-progress")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        std.sys.write_text("$root/index.json", "ignored")?
+        std.sys.write_text("$root/oci-put-blob123", "1234")?
+        assert received(root) == Option<u64>.Some(4)
+        std.sys.Fs.make_dir_all("$root/blobs/sha256")?
+        std.sys.Fs.rename("$root/oci-put-blob123", "$root/blobs/sha256/first")?
+        std.sys.write_text("$root/oci-put-blob456", "56")?
+        assert received(root) == Option<u64>.Some(6)
+        assert received("$root/none") == Option<u64>.Some(0)
+    }
+}

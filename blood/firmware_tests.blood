@@ -1,0 +1,81 @@
+/// The tests of ../src/firmware.rs.
+namespace adamite.firmware
+
+const UUID: str = "01234567-89ab-cdef-0123-456789abcdef"
+const OTHER: str = "fedcba98-7654-3210-fedc-ba9876543210"
+
+fn mounted(mount: str, superblock: str) -> str {
+    "22 21 0:14 / /sys/firmware/efi/efivars $mount shared:1 - efivarfs efivarfs $superblock\n"
+}
+
+fn disk() -> adamite.disk.Disk {
+    adamite.disk.Disk {
+        seq: 9, size: 1, model: "", serial: "", kind: .Internal, partitions: 1, windows: false,
+        parts: [adamite.disk.Part { number: 1, start: 0, size: 1, fstype: "vfat", kind: "EFI System", label: "" }],
+    }
+}
+
+fn refuses(text: str) -> bool {
+    try { let _ = parse_efibootmgr(text)?; false } catch { adamite.run.Problem { .. } => true }
+}
+
+fn hd(uuid: str, loader: str) -> str { "Boot0001* Fedora\tHD(1,GPT,$uuid,0x800,0x32000)/File($loader)\n" }
+
+test "checks both mount and filesystem access" {
+    let rw = mounted("rw,nosuid,nodev", "rw")
+    assert writable_efivars(rw)
+    assert !writable_efivars("")
+    assert !writable_efivars(mounted("ro", "rw"))
+    assert !writable_efivars(mounted("rw", "ro"))
+    assert !writable_efivars(rw.replace("efivarfs", "tmpfs"))
+    assert !writable_efivars("$rw${mounted("ro", "rw")}")
+}
+
+test "reads efibootmgr" {
+    let loader = "\\EFI\\fedora\\shimx64.efi"
+    let upper = std.text.ascii_upper_str(UUID)
+    let text = "BootCurrent: 0001\nTimeout: 0 seconds\nBootOrder: 0001,0002\n${hd(upper, loader)}      dp: 04 01\n    data: 00\nBoot0002* PXE\tPciRoot(0x0)/Pci(0x1c,0x0)\nBoot0003  Old\tHD(2,MBR,0x1234,0x800,0x10)/File(\\x)\n"
+    assert parse_efibootmgr(text)? == [BootTarget { partition: 1, part_uuid: UUID, loader: loader.clone() }]
+    // An older one.
+    assert parse_efibootmgr("Boot0001* Fedora\tHD(1,GPT,$UUID,0x800,0x32000)/$loader\n")?.len() == 1
+    for bad in [
+        "", "nonsense\n", "Boot00zz* A\tHD(1)\n", "Boot0001# A\tHD(1)\n", "Boot0001* A\n", "Boot0001* A\t\n",
+        "Boot0001* A\tnonsense\n", "Boot0001* A\tHD(1,GPT\n", "Boot0001* A\tHD(0,GPT,$UUID,0x1,0x1)/File(\\a)\n",
+        "Boot0001* A\tHD(1,GPT,zz,0x1,0x1)/File(\\a)\n", "Boot0001* A\tHD(1,GPT,$UUID,1,0x1)/File(\\a)\n",
+        "Boot0001* A\tHD(1,GPT,$UUID,0x1,0x1)/File(\\a\n", "Boot0001* A\tHD(1,GPT,$UUID,0x1,0x1)/File(\\..\\a)\n",
+    ] { assert refuses(bad) }
+}
+
+test "plans only what is there and missing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("adamite-firmware")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let loader = "\\EFI\\fedora\\shimx64.efi"
+        assert plan(root, 1, UUID, [])?.is_empty()
+        std.sys.Fs.make_dir_all("$root/EFI/fedora")?
+        std.sys.write_text("$root/EFI/fedora/shimx64.efi", "x")?
+        assert plan(root, 1, UUID, [])? == [Entry { label: "Fedora", loader }]
+        let there = BootTarget { partition: 1, part_uuid: UUID, loader: "\\efi\\FEDORA\\shimx64.efi" }
+        assert plan(root, 1, UUID, [there.clone()])?.is_empty()
+        // The same loader on another partition doesn't count.
+        assert plan(root, 2, UUID, [there.clone()])?.len() == 1
+        assert plan(root, 1, OTHER, [there.clone()])?.len() == 1
+        // Nor does a link.
+        std.sys.Fs.make_dir_all("$root/EFI/ubuntu")?
+        std.sys.Fs.symlink("$root/EFI/fedora/shimx64.efi", "$root/EFI/ubuntu/shimx64.efi")?
+        assert plan(root, 1, UUID, [there])?.is_empty()
+    }
+}
+
+test "restores a fixed pair" {
+    let entry = Entry { label: "Fedora", loader: "\\EFI\\fedora\\shimx64.efi" }
+    assert restore_args(disk(), 1, entry)? == [
+        "--quiet", "--create", "--disk", "/dev/disk/by-diskseq/9", "--part", "1", "--label", "Fedora",
+        "--loader", "\\EFI\\fedora\\shimx64.efi",
+    ]
+    let wrong = Entry { label: "ubuntu", ..entry.clone() }
+    let refused = try { let _ = restore_args(disk(), 1, wrong)?; false } catch { adamite.run.Problem { .. } => true }
+    let elsewhere = try { let _ = restore_args(disk(), 2, entry)?; false } catch { adamite.run.Problem { .. } => true }
+    assert refused && elsewhere
+}

@@ -1,0 +1,102 @@
+/// The tests of ../src/disk.rs.
+namespace adamite.disk
+
+/// lsblk's fields for a disk that may be erased, in JSON.
+fn fields() -> std.OrderedMap<str, str> {
+    let m = std.OrderedMap.new<str, str>()
+    m.insert("path", "\"/dev/nvme0n1\"")
+    m.insert("type", "\"disk\"")
+    m.insert("size", "512000000000")
+    m.insert("model", "\" Fast SSD \"")
+    m.insert("serial", "\"S1\"")
+    m.insert("tran", "\"nvme\"")
+    m.insert("ro", "false")
+    m.insert("disk-seq", "1")
+    m.insert("fstype", "null")
+    m.insert("parttypename", "null")
+    m.insert("mountpoints", "[]")
+    m
+}
+
+fn device(changes: Vec<(str, str)>) -> str {
+    let m = fields()
+    for c in changes { m.insert(c.0.clone(), c.1.clone()) }
+    let all: Vec<str> = []
+    m.for_each { k, v => all.push("\"$k\": $v") }
+    "{${std.text.join(all, ", ")}}"
+}
+
+fn part(fstype: str, kind: str, more: str) -> str {
+    "{\"path\": \"/dev/nvme0n1p1\", \"type\": \"part\", \"fstype\": \"$fstype\", \"parttypename\": \"$kind\", $more}"
+}
+
+fn disks(devices: Vec<str>) -> Vec<Disk> fails { adamite.run.Problem } {
+    parse("{\"blockdevices\": [${std.text.join(devices, ", ")}]}") { path => path.starts_with("/dev/mmcblk") }?
+}
+
+fn only(changes: Vec<(str, str)>) -> Vec<Disk> fails { adamite.run.Problem } { disks([device(changes)])? }
+
+test "offers an empty disk" {
+    let found = only([("disk-seq", "7")])?
+    assert found.len() == 1
+    assert found[0].path() == "/dev/disk/by-diskseq/7"
+    assert found[0].partition(3) == "/dev/disk/by-diskseq/7-part3"
+    assert found[0].model == "Fast SSD" && found[0].kind == .Internal
+    assert found[0].partitions == 0 && !found[0].windows
+}
+
+test "never offers what must not be erased" {
+    let free = "\"mountpoints\": []"
+    let used = part("iso9660", "", "\"mountpoints\": [\"/run/install/repo\"]")
+    let bad: Vec<(str, str)> = [
+        ("type", "\"rom\""), ("type", "\"loop\""), ("path", "\"/dev/zram0\""),
+        ("ro", "true"), ("ro", "null"), ("size", "31999999999"), ("size", "null"),
+        ("fstype", "\"iso9660\""), ("disk-seq", "null"),
+        ("mountpoints", "[\"/run/install/repo\"]"), ("mountpoints", "[\"[SWAP]\"]"), ("mountpoints", "null"),
+        ("children", "[${part("vfat", "", free)}, ${part("ext4", "", "\"mountpoints\": [\"/mnt\"]")}]"),
+        // As with a stick that starts the ISO through a device mapper.
+        ("children", "[${part("exfat", "", "$free, \"children\": [$used]")}]"),
+    ]
+    for change in bad { assert only([change.clone()])?.is_empty() }
+}
+
+test "says what is on a disk" {
+    let free = "\"mountpoints\": []"
+    let windows = "[${part("vfat", "EFI System", "\"mountpoints\": [null]")}, ${part("", "Microsoft reserved", free)}]"
+    assert only([("children", windows)])?[0].windows
+    assert only([("children", "[${part("BitLocker", "Microsoft basic data", free)}]")])?[0].windows
+    let numbered = part("ntfs", "Microsoft basic data", "$free, \"partn\": 3, \"start\": 2048, \"size\": 1000000")
+    let parts = only([("children", "[$numbered]")])?[0].parts.clone()
+    assert parts == [Part {
+        number: 3, start: 1048576, size: 1000000, fstype: "ntfs", kind: "Microsoft basic data", label: "",
+    }]
+    let linux = only([("children", "[${part("btrfs", "Linux filesystem", free)}]")])?
+    assert linux[0].partitions == 1 && !linux[0].windows
+    assert only([("tran", "\"usb\"")])?[0].kind == .Usb
+    assert only([("path", "\"/dev/mmcblk0\""), ("tran", "null")])?[0].kind == .SdCard
+}
+
+test "tells equal disks apart" {
+    let chosen = only([])?[0].clone()
+    assert disks([device([("disk-seq", "2")]), device([])])?.contains(chosen)
+    // Unplugged, or plugged in again, or another one in its place.
+    assert !disks([])?.contains(chosen)
+    assert !only([("disk-seq", "2")])?.contains(chosen)
+    assert !only([("serial", "\"S2\"")])?.contains(chosen)
+    // After a failed installation it's the same device, but not the same content.
+    let half = only([("children", "[${part("vfat", "EFI System", "\"mountpoints\": []")}]")])?[0].clone()
+    assert half != chosen && half.is_same_device(chosen)
+    assert !only([("disk-seq", "2")])?[0].is_same_device(chosen)
+}
+
+test "refuses nonsense" {
+    for bad in ["", "{}"] {
+        let refused = try { parse(bad) { _ => false }?; false } catch { adamite.run.Problem { .. } => true }
+        assert refused
+    }
+}
+
+test "sizes" {
+    assert size(512110190592) == "512 GB" && size(1000204886016) == "1.0 TB"
+    assert size(104857600) == "105 MB" && size(8004886016) == "8.0 GB"
+}

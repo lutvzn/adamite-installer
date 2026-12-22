@@ -1,0 +1,62 @@
+/// The tests of ../src/keys.rs.
+namespace adamite.keys
+
+test "every character" {
+    let all = " "
+    for i in 0..PAGES.len {
+        let n: u64 = 0
+        for _c in PAGES[i].chars() { n += 1 }
+        assert n == (if i % 3 == 0 { 10 } else { 9 })
+        all.push(PAGES[i])
+    }
+    for c in 32..127u32 { assert all.contains(std.text.from_scalar(c)) }
+}
+
+test "no keys on top of each other" {
+    let taken: Set<i32> = Set.new()
+    let keys = Keyboard {}
+    for key in keys.keys() {
+        for x in (key.column)..(key.column + key.width) {
+            assert x < COLUMNS && taken.insert(x + key.row * 100)
+        }
+    }
+}
+
+fn first(k: Keyboard) -> What { k.keys()[0].what }
+
+fn here(k: Keyboard) -> Option<What> {
+    if k.here() is .Some(key) { .Some(key.what) } else { .None }
+}
+
+test "shift, pages and steps" {
+    let keys = Keyboard {}
+    keys.press_shift(false)
+    assert first(keys) == What.Char('Q')
+    keys.typed()
+    assert first(keys) == What.Char('q')
+    keys.press_shift(false)
+    keys.press_shift(true)
+    keys.typed()
+    assert keys.shift == .Locked
+    keys.press_page()
+    assert first(keys) == What.Char('1')
+    keys.press_page()
+
+    assert here(keys) == Option<What>.Some(.Char('g'))
+    keys.step(.Right)
+    assert here(keys) == Option<What>.Some(.Char('h'))
+    // Down to the space bar and back up is the same letter.
+    let before = keys
+    keys.step(.Down)
+    keys.step(.Down)
+    assert here(keys) == Option<What>.Some(.Space)
+    keys.step(.Up)
+    keys.step(.Up)
+    assert keys == before
+}
+
+test "held letters" {
+    assert held('C') == [67, 199]
+    assert held('S') == [83, 7838]
+    assert held('q').is_empty() && held('1').is_empty()
+}
